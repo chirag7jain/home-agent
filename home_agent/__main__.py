@@ -11,6 +11,10 @@ def main() -> None:
         from .vault import cli
 
         cli(sys.argv[2:])
+    elif cmd == "doctor":
+        from .doctor import main as doctor
+
+        doctor()
     elif cmd == "supervise":
         from .supervisor import main as supervise
 
@@ -20,7 +24,7 @@ def main() -> None:
 
         run_bot()
     else:
-        raise SystemExit("usage: python -m home_agent [supervise | run | google-auth | vault ...]")
+        raise SystemExit("usage: python -m home_agent [supervise | run | doctor | google-auth | vault ...]")
 
 
 if __name__ == "__main__":

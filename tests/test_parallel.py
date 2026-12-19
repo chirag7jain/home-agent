@@ -97,6 +97,7 @@ def make_bot(max_parallel=2):
     bot._task_no = itertools.count(1)
     bot.slots = asyncio.Semaphore(max_parallel)
     bot.changes = SimpleNamespace(status=lambda n: None)  # supervisor hand-off, not needed here
+    bot.allow = None
     return bot
 
 

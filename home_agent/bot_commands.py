@@ -12,6 +12,9 @@ COMMANDS = [
     ("drafts", "", "Playbooks and rules the observer learned, waiting for Save / Discard"),
     ("memory", "[file]", "List memory files, or show one, e.g. /memory preferences.md"),
     ("forget", "<file>", "Delete a memory file, e.g. /forget playbooks/amc.md"),
+    ("search", "<words>", "Search your past conversations with the agent"),
+    ("allowed", "[clear]", "Actions you chose to always allow; 'clear' forgets them"),
+    ("doctor", "", "Check the agent's setup: permissions, keys, Chrome, git, Claude Code"),
     ("build", "<change>", "Ask for a new capability or change; you approve the diff before it goes live"),
     ("fixes", "", "Fixes and changes waiting for Apply / Discard"),
     ("login", "<site>", "Open a site in the agent's Chrome to sign in at the laptop, e.g. /login amazon"),
@@ -20,6 +23,7 @@ COMMANDS = [
 LAPTOP_COMMANDS = [
     ("./run.sh", "start the agent (with the supervisor and self-fixer)"),
     ("./run.sh run", "start just the bot, without the supervisor"),
+    ("./run.sh doctor", "check the setup and say what to fix"),
     ("./run.sh vault add-login <site>", "save a login to the Keychain"),
     ("./run.sh vault add-card", "save a card (CVC is never stored)"),
     ("./run.sh vault add-address <label>", "save an address"),

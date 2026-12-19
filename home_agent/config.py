@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,15 +12,26 @@ import yaml
 HOME_DIR = Path(os.environ.get("HOME_AGENT_DIR", Path.home() / ".home-agent")).expanduser()
 
 
-def _load_dotenv(path: Path) -> None:
+def _read_dotenv(path: Path) -> dict[str, str]:
+    """Parse a .env file. Values are returned, never put into os.environ, so child processes don't inherit them."""
+    out: dict[str, str] = {}
     if not path.exists():
-        return
+        return out
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+        out.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    return out
+
+
+_SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
+
+
+def clean_env() -> dict[str, str]:
+    """The environment for helper processes (Chrome, osascript): everything except secret-looking variables."""
+    return {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
 
 
 @dataclass
@@ -42,7 +54,7 @@ class Settings:
     # attach: start Chrome normally (own profile) and attach over its local DevTools port. launch: Playwright starts it.
     browser_mode: str = "attach"
     chrome_path: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    cdp_port: int = 9222
+    cdp_port: int = 0  # unused: Chrome picks its own port and the agent reads it from the profile folder
     chrome_idle_close_min: float = 15  # quit the agent's Chrome after this long unused (0 = keep it open)
     chrome_args: list[str] = field(default_factory=list)
     browser_profile_dir: Path = HOME_DIR / "browser-profile"
@@ -66,6 +78,8 @@ class Settings:
     mcp_servers: list[dict] = field(default_factory=list)
 
     approval_timeout_s: int = 900
+    intent_check: bool = True       # after reading outside content, compare actions with what you asked
+    compact_after_steps: int = 30   # long tasks: summarize older steps every N tool steps (0 = off)
     max_parallel_tasks: int = 3  # tasks (and watch checks) running at the same time; more wait in a queue
     # Other people who may use the bot, by numeric Telegram id -> name. They get full access: your Chrome
     # sign-ins, vault, calendar and memory. You get an FYI whenever they approve or decline something.
@@ -84,8 +98,13 @@ class Settings:
 
 def load_settings(config_path: Path | None = None) -> Settings:
     root = Path(__file__).resolve().parent.parent
-    _load_dotenv(root / ".env")
-    _load_dotenv(HOME_DIR / ".env")
+    env: dict[str, str] = {}
+    for dotenv in (root / ".env", HOME_DIR / ".env"):
+        for k, v in _read_dotenv(dotenv).items():
+            env.setdefault(k, v)
+
+    def get(key: str) -> str | None:
+        return os.environ.get(key) or env.get(key)
 
     cfg: dict = {}
     for candidate in [config_path, HOME_DIR / "config.yaml", root / "config.yaml"]:
@@ -93,14 +112,14 @@ def load_settings(config_path: Path | None = None) -> Settings:
             cfg = yaml.safe_load(Path(candidate).read_text()) or {}
             break
 
-    missing = [k for k in ("ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_USER_ID") if not os.environ.get(k)]
+    missing = [k for k in ("ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_USER_ID") if not get(k)]
     if missing:
         raise SystemExit(f"Missing settings in .env: {', '.join(missing)} (see .env.example)")
 
     s = Settings(
-        anthropic_api_key=os.environ["ANTHROPIC_API_KEY"],
-        telegram_bot_token=os.environ["TELEGRAM_BOT_TOKEN"],
-        telegram_user_id=int(os.environ["TELEGRAM_USER_ID"]),
+        anthropic_api_key=get("ANTHROPIC_API_KEY"),
+        telegram_bot_token=get("TELEGRAM_BOT_TOKEN"),
+        telegram_user_id=int(get("TELEGRAM_USER_ID")),
     )
     for key, value in cfg.items():
         if not hasattr(s, key):

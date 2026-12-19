@@ -123,8 +123,10 @@ class HomeDesktop(BetaAsyncAbstractComputerToolset20260801):
                   'set n to name of p\nset t to ""\ntry\nset t to name of front window of p\nend try\n'
                   'return n & "|" & t')
         try:
+            from .config import clean_env
+
             proc = await asyncio.create_subprocess_exec("osascript", "-e", script, stdout=asyncio.subprocess.PIPE,
-                                                        stderr=asyncio.subprocess.DEVNULL)
+                                                        stderr=asyncio.subprocess.DEVNULL, env=clean_env())
             out, _ = await asyncio.wait_for(proc.communicate(), 5)
             front = out.decode(errors="ignore").strip()
         except Exception:

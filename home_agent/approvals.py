@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Protocol
 
@@ -20,6 +22,36 @@ class Transport(Protocol):
     async def send_text(self, text: str) -> None: ...
 
 
+class AllowStore:
+    """Approvals you chose to remember: "for this session" (until restart) or "always" (saved to a file).
+    Only low-risk actions are ever offered these choices; purchases and the like always ask."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else None
+        self.session: set[str] = set()
+
+    def always(self) -> list[str]:
+        if self.path and self.path.exists():
+            return sorted(json.loads(self.path.read_text()))
+        return []
+
+    def allowed(self, key: str) -> bool:
+        return key in self.session or key in self.always()
+
+    def add(self, key: str, scope: str) -> None:
+        if scope == "always" and self.path:
+            self.path.write_text(json.dumps(sorted(set(self.always()) | {key}), indent=1))
+        else:
+            self.session.add(key)
+
+    def clear(self) -> int:
+        n = len(self.always()) + len(self.session)
+        self.session.clear()
+        if self.path and self.path.exists():
+            self.path.unlink()
+        return n
+
+
 @dataclass
 class _Pending:
     future: asyncio.Future
@@ -29,26 +61,50 @@ class _Pending:
 class Broker:
     """One per chat. Holds pending approvals and the one open question."""
 
-    def __init__(self, transport: Transport, timeout_s: int = 900, prefix: str = ""):
+    def __init__(self, transport: Transport, timeout_s: int = 900, prefix: str = "", allow: AllowStore | None = None):
         self.transport = transport
         self.timeout_s = timeout_s
         self.prefix = prefix  # keeps approval ids unique across parallel tasks
         self.question_message_id = None  # the Telegram message that asked the open question
+        self.allow = allow
+        self.vet = None  # async (title, detail) -> warning | None: the intent check for this task
         self._approvals: dict[str, _Pending] = {}
         self._question: asyncio.Future | None = None
         self._ids = itertools.count(1)
         self.fyi = None  # async (text) -> None: tells the owner about approvals given by someone else
 
     # ---- approvals -------------------------------------------------------------------------------
-    async def approve(self, title: str, detail: str, image_png: bytes | None = None) -> bool:
+    async def approve(self, title: str, detail: str, image_png: bytes | None = None,
+                      remember_key: str | None = None) -> bool:
+        """remember_key: set only for low-risk actions; offers "for this session" / "always here"."""
+        warning = None
+        if self.vet is not None:
+            try:
+                warning = await self.vet(title, detail)
+            except Exception:
+                warning = None
+        if warning or self.allow is None:
+            remember_key = None  # never remembered when it doesn't match the request
+        if remember_key and self.allow.allowed(remember_key):
+            audit("approval_remembered", key=remember_key)
+            record("approval", title=title, detail=detail, approved=True, remembered=True)
+            return True
         request_id = f"{self.prefix}a{next(self._ids)}"
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        text = f"⚠️ Approval needed: {title}\n\n{detail}\n\nApprove only if this is exactly what you want."
+        flag = f"🚩 This doesn't match what you asked for: {warning}\n\n" if warning else ""
+        text = f"{flag}⚠️ Approval needed: {title}\n\n{detail}\n\nApprove only if this is exactly what you want."
         self._approvals[request_id] = _Pending(fut, text)
-        audit("approval_requested", id=request_id, title=title, detail=detail)
-        await self.transport.send_approval(request_id, text, image_png)
+        audit("approval_requested", id=request_id, title=title, detail=detail, mismatch=warning)
+        if remember_key:
+            await self.transport.send_approval(request_id, text, image_png, remember=True)
+        else:
+            await self.transport.send_approval(request_id, text, image_png)
         try:
-            ok = bool(await asyncio.wait_for(fut, self.timeout_s))
+            answer = await asyncio.wait_for(fut, self.timeout_s)
+            ok = bool(answer)
+            if remember_key and answer in ("session", "always"):
+                self.allow.add(remember_key, answer)
+                audit("approval_scope_saved", key=remember_key, scope=answer)
         except asyncio.TimeoutError:
             ok = False
             await self.transport.send_text("⏱️ No answer, so I treated that as declined.")
@@ -63,11 +119,11 @@ class Broker:
                 pass
         return ok
 
-    def resolve_approval(self, request_id: str, approved: bool) -> bool:
+    def resolve_approval(self, request_id: str, approved: bool, scope: str | None = None) -> bool:
         pending = self._approvals.get(request_id)
         if not pending or pending.future.done():
             return False
-        pending.future.set_result(approved)
+        pending.future.set_result((scope or True) if approved else False)
         return True
 
     # ---- questions -------------------------------------------------------------------------------

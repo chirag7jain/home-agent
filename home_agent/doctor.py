@@ -1,0 +1,146 @@
+"""`./run.sh doctor` and /doctor: check everything the agent depends on and say how to fix what's missing."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+OK, WARN, BAD = "✅", "⚠️", "❌"
+Check = tuple[str, str, str]  # (status, name, detail)
+
+
+def _git(repo: Path, *args) -> tuple[int, str]:
+    try:
+        r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=15)
+        return r.returncode, r.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def run_checks(online: bool = True) -> list[Check]:
+    from . import config
+
+    out: list[Check] = []
+    add = lambda status, name, detail="": out.append((status, name, detail))  # noqa: E731
+    repo = Path(__file__).resolve().parent.parent
+    home = config.HOME_DIR
+
+    v = sys.version_info
+    add(OK if v >= (3, 10) else BAD, "Python", f"{v.major}.{v.minor}.{v.micro}")
+    missing = []
+    for mod in ("anthropic", "playwright", "telegram", "yaml", "keyring", "mss", "pyautogui", "PIL"):
+        try:
+            importlib.import_module(mod)
+        except Exception:
+            missing.append(mod)
+    add(BAD if missing else OK, "Packages", f"missing: {', '.join(missing)}. Run ./setup.sh" if missing else "installed")
+
+    settings = None
+    try:
+        settings = config.load_settings()
+        add(OK, "Settings", f"{home}/.env and config.yaml load")
+    except SystemExit as e:
+        add(BAD, "Settings", str(e))
+    except Exception as e:
+        add(BAD, "Settings", f"{type(e).__name__}: {e}")
+
+    env_file = home / ".env"
+    if env_file.exists() and env_file.stat().st_mode & 0o077:
+        add(WARN, ".env permissions", f"readable by others. Run: chmod 600 {env_file}")
+
+    if settings:
+        if settings.browser_mode == "attach":
+            ok = Path(settings.chrome_path).exists()
+            add(OK if ok else BAD, "Google Chrome", settings.chrome_path if ok else
+                f"not found at {settings.chrome_path}. Install Chrome or set chrome_path in config.yaml")
+        if online:
+            try:
+                import httpx
+
+                r = httpx.get(f"https://api.telegram.org/bot{settings.telegram_bot_token}/getMe", timeout=10).json()
+                add(OK if r.get("ok") else BAD, "Telegram bot token",
+                    f"@{r['result']['username']}" if r.get("ok") else "rejected by Telegram. Check TELEGRAM_BOT_TOKEN")
+            except Exception as e:
+                add(WARN, "Telegram bot token", f"couldn't reach Telegram ({type(e).__name__})")
+            try:
+                import anthropic
+
+                anthropic.Anthropic(api_key=settings.anthropic_api_key, timeout=15).models.list(limit=1)
+                add(OK, "Anthropic API key", "accepted")
+            except Exception as e:
+                bad = "Authentication" in type(e).__name__ or "PermissionDenied" in type(e).__name__
+                add(BAD if bad else WARN, "Anthropic API key",
+                    "rejected. Check ANTHROPIC_API_KEY" if bad else f"couldn't verify ({type(e).__name__})")
+
+    try:
+        import keyring
+
+        name = type(keyring.get_keyring()).__module__
+        add(OK if "macOS" in name or sys.platform != "darwin" else WARN, "Keychain (vault)", name)
+    except Exception as e:
+        add(WARN, "Keychain (vault)", f"{type(e).__name__}")
+
+    if sys.platform == "darwin":
+        try:
+            r = subprocess.run(["osascript", "-e", 'tell application "System Events" to name of first application '
+                                'process whose frontmost is true'], capture_output=True, text=True, timeout=10)
+            add(OK if r.returncode == 0 else BAD, "Accessibility permission", "granted" if r.returncode == 0 else
+                "missing. System Settings → Privacy & Security → Accessibility: add the app that runs the agent")
+        except Exception:
+            add(WARN, "Accessibility permission", "couldn't check")
+        try:
+            import ctypes
+
+            cg = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+            ok = bool(cg.CGPreflightScreenCaptureAccess())
+            add(OK if ok else BAD, "Screen Recording permission", "granted" if ok else
+                "missing. System Settings → Privacy & Security → Screen & System Audio Recording")
+        except Exception:
+            add(WARN, "Screen Recording permission", "couldn't check")
+        add(OK if shutil.which("sandbox-exec") else WARN, "Sandbox for fixer tests",
+            "available" if shutil.which("sandbox-exec") else "sandbox-exec not found; fixer tests run unsandboxed")
+
+    code, _ = _git(repo, "rev-parse", "HEAD")
+    if code != 0:
+        add(WARN, "Git repo", "no repo or no commit yet; the self-fixer and /build need one")
+    else:
+        _, dirty = _git(repo, "status", "--porcelain", "--untracked-files=no")
+        add(WARN if dirty else OK, "Git repo", "uncommitted changes: fixes can't be applied until you commit"
+            if dirty else "clean")
+        _, hooks = _git(repo, "config", "core.hooksPath")
+        add(OK if hooks == "githooks" else WARN, "Secret check before commits",
+            "on" if hooks == "githooks" else "off. Run: git config core.hooksPath githooks")
+    claude = shutil.which(settings.fixer_claude if settings else "claude")
+    add(OK if claude else WARN, "Claude Code (self-fixer, /build)", claude or
+        "not installed: npm install -g @anthropic-ai/claude-code, then run `claude` once to sign in")
+
+    ready = home / "run" / "ready.json"
+    try:
+        pid = json.loads(ready.read_text())["pid"]
+        os.kill(pid, 0)
+        add(OK, "Bot process", f"running (pid {pid})")
+    except Exception:
+        add(WARN, "Bot process", "not running. Start it with ./run.sh")
+    token = home / "google_token.json"
+    add(OK if token.exists() else WARN, "Google Calendar", "connected" if token.exists() else
+        "not connected (optional): ./run.sh google-auth")
+    return out
+
+
+def format_checks(checks: list[Check]) -> str:
+    bad = sum(1 for s, _, _ in checks if s == BAD)
+    warn = sum(1 for s, _, _ in checks if s == WARN)
+    head = "All good." if not bad and not warn else f"{bad} problem(s), {warn} warning(s)."
+    return head + "\n" + "\n".join(f"{s} {name}: {detail}" for s, name, detail in checks)
+
+
+def main() -> None:
+    checks = run_checks()
+    print(format_checks(checks))
+    sys.exit(1 if any(s == BAD for s, _, _ in checks) else 0)

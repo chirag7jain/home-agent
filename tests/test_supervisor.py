@@ -1,7 +1,6 @@
 """Supervisor end-to-end in a throwaway git repo, with a stand-in for Claude Code and a tiny app as the bot."""
 
 import asyncio
-import json
 import subprocess
 import sys
 import textwrap

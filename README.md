@@ -153,6 +153,24 @@ Setup: install Claude Code (`npm install -g @anthropic-ai/claude-code`) and run 
 (or set `fixer_use_api_key: true` to bill your API key). The project must be a git repo with a first commit, and
 applying needs no uncommitted edits to tracked files, so commit after you change code yourself.
 
+## Intent check, remembered approvals, long tasks, search, doctor
+
+- **Intent check** (`intent_check`): once a task has read outside content (a web page, search results), what the
+  agent then tries is compared with what you asked. Opening a site you didn't mention, typing longer text, and
+  every approval card are checked by a small model; a mismatch becomes an approval marked 🚩 with the reason. It
+  is never applied silently and never remembered. If the checking model is unreachable, the normal rules apply.
+- **Remembered approvals**: low-risk gated actions (a plain Submit / Next / Enter on a page with no total) offer
+  **For this session** and **Always here** next to Approve / Decline. Anything with a total, on a checkout page,
+  or labelled pay / buy / book / send / delete… always asks. `/allowed` lists them; `/allowed clear` forgets them.
+- **Long tasks** (`compact_after_steps`, default 30): older steps and screenshots are summarized by the API so the
+  task stays affordable and under the image limit.
+- **Search**: every request and final reply is kept for a year in a full-text index (plain text, in
+  `~/.home-agent/home_agent.db`). `/search sushi reservation`, or just ask ("what was that restaurant?").
+- **Watch circuit breaker**: after 3 failed checks a watch pauses for 30 min, tries once, and doubles the pause
+  (up to 6 h) while it keeps failing. You're told when it pauses and when it works again.
+- **Doctor**: `./run.sh doctor` or `/doctor` checks Python and packages, settings, keys, Chrome, the Keychain,
+  macOS permissions, git state, Claude Code, the bot process and Calendar, and says how to fix what's wrong.
+
 ## Safety model: checks in code, not just in the prompt
 
 | What | How it's enforced |
@@ -220,6 +238,9 @@ home_agent/
   changes.py    hand-off files between the bot and the supervisor
   remote.py     phone remote control for steps you do yourself (CAPTCHAs): grid screenshots, your clicks/typing
   watches.py    recurring checks: schedule, read-only check runs, de-duplicated alerts
+  intent.py     compares actions with your request once outside content was read
+  doctor.py     setup checks for ./run.sh doctor and /doctor
+  click_check.py second opinion for clicks on checkout pages
   capture.py    offers to save logins/cards you type yourself in the agent's Chrome
   observer.py   records each run, drafts playbooks/rules for approval, feeds approved ones into later runs
   secure_fill.py / vault.py   logins, cards, addresses filled without Claude seeing them (Keychain vault)

@@ -130,6 +130,8 @@ def test_card_in_payment_iframe_without_cvc(tmp_path, site):
             card = vault.get(vault.entries("card")[0].key)
             assert card["cc-number"] == "4242424242424242" and card["postal-code"] == "94107"
             assert "123" not in str(card)  # CVC never captured
+            assert b.secrets.redact("ship to 94107") == "ship to 94107"  # a ZIP isn't hidden from page text
+            assert "4242" not in b.secrets.redact("card 4242 4242 4242 4242")
         finally:
             await b.close()
 
@@ -153,18 +155,15 @@ def test_agent_filled_values_are_not_captured(tmp_path, site):
 
 
 def test_capture_works_in_attach_mode_across_restarts(tmp_path, site):
-    import socket
     import subprocess
 
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    profile = str(tmp_path / "profile")
 
     async def go():
         for attempt, pw in enumerate(["First-Pa55!", "Second-Pa55!"]):
             b, vault, cap, sent = setup(tmp_path)
             b.settings.browser_mode, b.settings.chrome_path = "attach", CHROME
-            b.settings.cdp_port, b.settings.chrome_args = port, ["--headless=new"]
+            b.settings.chrome_args = ["--headless=new"]
             await b.start()
             try:
                 page = await b._ctx.new_page()
@@ -180,4 +179,4 @@ def test_capture_works_in_attach_mode_across_restarts(tmp_path, site):
     try:
         asyncio.run(go())
     finally:
-        subprocess.run(["pkill", "-f", f"remote-debugging-port={port}"])
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])

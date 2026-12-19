@@ -22,8 +22,12 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import logging
+
 from .audit import audit
 from .guards import contains_card_number
+
+log = logging.getLogger("home_agent.observer")
 
 _current: contextvars.ContextVar["Trace | None"] = contextvars.ContextVar("trace", default=None)
 
@@ -94,8 +98,8 @@ LEARN_TOOL = {
         "properties": {
             "outcome": {"type": "string", "enum": ["success", "partial", "failed", "no_action"]},
             "playbook": {
-                "type": ["object", "null"],
-                "description": "A new or updated playbook for this kind of task, or null if nothing reusable.",
+                "type": "object",
+                "description": "A new or updated playbook for this kind of task. Leave it out if nothing is reusable.",
                 "properties": {
                     "slug": {"type": "string", "description": "kebab-case, generic: amc-book-tickets, amazon-reorder"},
                     "title": {"type": "string"},
@@ -217,6 +221,7 @@ class Observer:
             learning = next(b.input for b in resp.content if b.type == "tool_use")
         except Exception as e:
             audit("learn_error", error=repr(e))
+            log.warning("Observer couldn't review the run: %s", repr(e)[:300])
             return None
         self._update_stats(trace.playbooks_used, learning.get("outcome", ""))
         if not learning.get("playbook") and not learning.get("rules"):

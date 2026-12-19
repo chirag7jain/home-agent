@@ -17,7 +17,6 @@ import base64
 import logging
 import os
 import re
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -34,6 +33,7 @@ from anthropic.tools.browser import (
 from anthropic.types.beta import BetaBrowserStateTabEntryParam
 
 from .approvals import ApproveFn
+from .intent import base_domain
 from .observer import record
 from .secure_fill import _JS_MASK, SecretRegistry
 from .audit import audit
@@ -48,6 +48,16 @@ from .guards import (
 )
 
 log = logging.getLogger("home_agent.browser")
+
+_KNOWN_MEMBERS = (
+    "navigate screenshot zoom left_click right_click middle_click double_click triple_click hover left_click_drag "
+    "left_mouse_down left_mouse_up mouse_move scroll scroll_to type key hold_key form_input read_page find "
+    "get_page_text wait file_upload read_console read_network javascript_exec new_tab list_tabs switch_tab close_tab"
+).split()
+HIGH_RISK_LABEL = re.compile(r"pay|buy|order|purchas|book|reserv|donat|transfer|subscri|delet|remov|tip|checkout|"
+                             r"confirm|send|post|publish|cancel|refund|agree|accept|sign.?up|register|apply|trial",
+                             re.IGNORECASE)
+CHECKOUT_URL = re.compile(r"cart|checkout|payment|billing|purchase|order|booking|/pay\b|/buy\b", re.IGNORECASE)
 
 DECLINED = "The user declined this action. Do not retry it unless the user asks you to."
 SENSITIVE = (
@@ -213,19 +223,23 @@ def _pw_key(chord: str) -> str:
     return "+".join(_KEYS.get(p.lower(), p) for p in chord.split("+"))
 
 
-def _devtools_up(port: int) -> bool:
-    """A Chrome (not Electron or another embedded browser) answers DevTools on this port."""
+def _devtools_info(port: int) -> dict | None:
+    """What answers DevTools on this local port, if anything."""
     import json
     import urllib.request
 
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1) as r:
-            info = json.loads(r.read().decode() or "{}")
+            return json.loads(r.read().decode() or "{}")
     except Exception:
-        return False
-    browser, ua = info.get("Browser", ""), info.get("User-Agent", "")
-    return browser.startswith(("Chrome/", "HeadlessChrome/")) and "Electron" not in ua and bool(
-        info.get("webSocketDebuggerUrl"))
+        return None
+
+
+async def _quiet(awaitable) -> None:
+    try:
+        await awaitable
+    except Exception:
+        pass
 
 
 def _profile_chromes(profile: str) -> list[tuple[int, int | None]]:
@@ -282,6 +296,7 @@ class BrowserHost:
         self._ctx = None
         self.secrets = SecretRegistry()
         self.capture = None  # CaptureManager: offers to save logins/cards you type yourself
+        self.click_check = None  # async (png, label) -> bool: "would this click pay / order / submit?"
         self.lanes: list["HomeBrowser"] = []
         self._start_lock = asyncio.Lock()
         self.last_used = 0.0
@@ -298,6 +313,8 @@ class BrowserHost:
     # ---- lifecycle -------------------------------------------------------------------------------
     async def start(self) -> None:
         async with self._start_lock:
+            if self._ctx is not None and self._browser is not None and not self._browser.is_connected():
+                self._on_disconnect()
             if self._ctx is not None:
                 return
             from playwright.async_api import async_playwright
@@ -342,23 +359,26 @@ class BrowserHost:
         async with self._start_lock:
             if self._ctx is None:
                 return
-            try:
-                if self.settings.browser_mode == "attach" and self._browser is not None:
-                    cdp = await self._browser.new_browser_cdp_session()
-                    await cdp.send("Browser.close")
-                else:
-                    await self._ctx.close()
-            except Exception:
-                pass
+            ctx, browser = self._ctx, self._browser
             self._ctx = None
             self._browser = None
+            for lane in self.lanes:
+                lane._tabs.clear()
+                lane._active = None
+            try:
+                if self.settings.browser_mode == "attach" and browser is not None:
+                    cdp = await browser.new_browser_cdp_session()
+                    await cdp.send("Browser.close")
+                else:
+                    await ctx.close()
+            except Exception:
+                pass
             if self._pw is not None:
                 try:
                     await self._pw.stop()
                 except Exception:
                     pass
                 self._pw = None
-            (Path(self.settings.browser_profile_dir).parent / "chrome.json").unlink(missing_ok=True)
 
     async def _install_capture(self) -> None:
         from .capture import CAPTURE_JS
@@ -382,33 +402,39 @@ class BrowserHost:
                     pass
 
     async def _attach(self) -> None:
-        """Use a normally started Chrome (its own profile) and attach over a local DevTools port.
+        """Use a normally started Chrome (its own profile) and attach to it over DevTools.
 
         Chrome runs as a regular app: no automation mode, no "controlled by automated test software" banner, and it
         keeps running across agent restarts. You can use the window yourself, e.g. to sign in.
 
-        The agent only ever attaches to a Chrome it started itself: it records the port and process in
-        ~/.home-agent/chrome.json and checks both (and the profile) before re-attaching. A port that something else
-        is using (other apps often open a debugging port on 9222) is skipped, never attached to.
+        Chrome picks its own free port (--remote-debugging-port=0) and writes it to `DevToolsActivePort` inside the
+        profile folder. The agent reads the address from that file, so it can only ever attach to the Chrome that
+        owns the agent's profile, whatever else on the Mac is listening on a debugging port.
         """
-        import json
         import socket
         import subprocess
 
-        state_file = Path(self.settings.browser_profile_dir).parent / "chrome.json"
         profile = str(self.settings.browser_profile_dir)
 
-        def ours(pid: int) -> bool:
+        async def connect(port: int, pids: set[int]):
+            """Connect to DevTools on this port, and keep the connection only if the browser on the other end is
+            one of these processes (asked over DevTools itself). Anything else listening there is refused."""
+            if not await asyncio.to_thread(_devtools_info, port):
+                return None
+            browser = None
             try:
-                os.kill(pid, 0)
-            except (OSError, ProcessLookupError):
-                return False
-            try:
-                cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True,
-                                     timeout=5).stdout
-            except Exception:
-                return False
-            return f"--user-data-dir={profile}" in cmd
+                browser = await self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+                cdp = await browser.new_browser_cdp_session()
+                info = await cdp.send("SystemInfo.getProcessInfo")
+                await cdp.detach()
+                if any(p.get("type") == "browser" and p.get("id") in pids for p in info.get("processInfo", [])):
+                    return browser
+                log.warning("Port %s is answered by a different browser, not the agent's Chrome; ignoring it", port)
+            except Exception as e:
+                log.warning("Port %s isn't the agent's Chrome (%s)", port, str(e).splitlines()[0][:120])
+            if browser is not None:
+                await _quiet(browser.close())  # only drops this connection
+            return None
 
         def free(port: int) -> bool:
             with socket.socket() as sock:
@@ -418,67 +444,63 @@ class BrowserHost:
                 except OSError:
                     return False
 
-        port = None
-        try:
-            saved = json.loads(state_file.read_text())
-            if ours(int(saved["pid"])) and await asyncio.to_thread(_devtools_up, int(saved["port"])):
-                port = int(saved["port"])
-        except Exception:
-            pass
-
-        if port is None:
-            # A Chrome already running on the agent's own profile (e.g. started by an earlier version): adopt it if
-            # it has a DevTools port, otherwise close it so a new one can use the profile. Only Chromes started with
-            # this exact --user-data-dir are touched, never your everyday Chrome.
-            leftovers = await asyncio.to_thread(_profile_chromes, profile)
-            for pid, p in leftovers:
-                if p and await asyncio.to_thread(_devtools_up, p):
-                    port = p
-                    state_file.write_text(json.dumps({"pid": pid, "port": p}))
-                    log.info("Attached to the agent's Chrome already running (pid %s, port %s)", pid, p)
+        self._browser = None
+        leftovers = await asyncio.to_thread(_profile_chromes, profile)
+        for pid, port in leftovers:  # an agent Chrome that's already running: use it if it really answers
+            if port:
+                self._browser = await connect(port, {pid})
+                if self._browser is not None:
+                    log.info("Attached to the agent's Chrome that's already running (pid %s)", pid)
                     break
-            else:
-                for pid, _ in leftovers:
-                    log.warning("Closing a leftover agent Chrome (pid %s) that has no DevTools port", pid)
-                    await asyncio.to_thread(_stop_process, pid)
+        if self._browser is None:
+            for pid, _ in leftovers:  # one we can't talk to is holding the profile: close it
+                log.warning("Closing a leftover agent Chrome (pid %s) that can't be attached to", pid)
+                await asyncio.to_thread(_stop_process, pid)
+            from .config import clean_env
 
-        if port is None:
-            port = next((p for p in range(self.settings.cdp_port, self.settings.cdp_port + 50) if free(p)), None)
-            if port is None:
-                raise RuntimeError(f"No free port in {self.settings.cdp_port}-{self.settings.cdp_port + 49} for Chrome.")
-            if self.settings.cdp_port != port:
-                log.info("Port %s is in use by another program; starting the agent's Chrome on %s",
-                         self.settings.cdp_port, port)
             w, h = self.settings.viewport
-            args = [self.settings.chrome_path, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
-                    "--no-first-run", "--no-default-browser-check", f"--window-size={w},{h}",
-                    *self.settings.chrome_args, "about:blank"]
-            # Own session, so Chrome stays up when the agent restarts or stops.
-            try:
-                proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                        start_new_session=True)
-            except FileNotFoundError:
-                raise RuntimeError(f"Chrome not found at {self.settings.chrome_path}. Install Google Chrome or set "
-                                   "chrome_path in config.yaml.") from None
-            for _ in range(60):
-                if await asyncio.to_thread(_devtools_up, port):
+            last = "no free port"
+            for port in [p for p in range(9222, 9322) if free(p)][:3]:
+                args = [self.settings.chrome_path, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+                        "--no-first-run", "--no-default-browser-check", f"--window-size={w},{h}",
+                        *self.settings.chrome_args, "about:blank"]
+                try:  # own session, so Chrome outlives agent restarts; no API key or bot token in its environment
+                    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            start_new_session=True, env=clean_env())
+                except FileNotFoundError:
+                    raise RuntimeError(f"Chrome not found at {self.settings.chrome_path}. Install Google Chrome or "
+                                       "set chrome_path in config.yaml.") from None
+                for _ in range(80):
+                    self._browser = await connect(port, {proc.pid})
+                    if self._browser is not None or proc.poll() is not None:
+                        break
+                    await asyncio.sleep(0.5)
+                if self._browser is not None:
+                    log.info("Started the agent's Chrome (pid %s, port %s)", proc.pid, port)
                     break
-                if proc.poll() is not None:
-                    raise RuntimeError(
-                        "Chrome exited right away. Usually another Chrome is already using the agent's profile "
-                        f"({profile}): quit that Chrome window (Cmd-Q) and try again.")
-                await asyncio.sleep(0.5)
-            else:
-                raise RuntimeError(f"Chrome didn't open its DevTools port {port} in 30s.")
-            state_file.write_text(json.dumps({"pid": proc.pid, "port": port}))
+                last = (f"Chrome exited right away (code {proc.returncode})" if proc.poll() is not None
+                        else f"Chrome didn't answer on port {port} within 40s")
+                if proc.poll() is None:
+                    await asyncio.to_thread(_stop_process, proc.pid)
+            if self._browser is None:
+                raise RuntimeError(f"Couldn't start the agent's Chrome: {last}. Run ./run.sh doctor.")
 
-        endpoint = f"http://127.0.0.1:{port}"
-        try:
-            self._browser = await self._pw.chromium.connect_over_cdp(endpoint)
-        except Exception as e:
-            raise RuntimeError(f"Couldn't attach to the agent's Chrome on port {port}: {str(e).splitlines()[0]}. "
-                               "Quit the agent's Chrome window (Cmd-Q) and try again.") from e
+        self._browser.on("disconnected", lambda *_: self._on_disconnect())
         self._ctx = self._browser.contexts[0] if self._browser.contexts else await self._browser.new_context()
+
+    def _on_disconnect(self) -> None:
+        """Chrome was quit, crashed or closed for idleness: forget it, so the next browser call starts a new one."""
+        if self._ctx is None:
+            return
+        log.info("The agent's Chrome went away; it will be reopened when next needed")
+        self._ctx = None
+        self._browser = None
+        for lane in self.lanes:
+            lane._tabs.clear()
+            lane._active = None
+        pw, self._pw = self._pw, None
+        if pw is not None:
+            asyncio.ensure_future(_quiet(pw.stop()))
 
     async def _launch(self) -> None:
         """Playwright-launched browser (used by the tests, and if you set browser_mode: launch)."""
@@ -588,6 +610,7 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
         self._counter = 0
         self._changes: list = []
         self._lock = asyncio.Lock()
+        self.intent = None  # IntentGuard for this task (set by the agent)
         self.host.lanes.append(self)
 
         async def url_policy(context: BetaURLContext, url: str) -> None:
@@ -598,7 +621,10 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
 
         # Overriding `execute` (below) makes the SDK treat every member as implemented, so switch off the ones
         # this driver doesn't serve.
-        from anthropic._data.browser_toolset_members import BROWSER_TOOLSET_MEMBERS
+        try:
+            from anthropic._data.browser_toolset_members import BROWSER_TOOLSET_MEMBERS
+        except Exception:  # SDK-internal module: fall back to the known member list if it moves
+            BROWSER_TOOLSET_MEMBERS = _KNOWN_MEMBERS
 
         base = BetaAsyncAbstractBrowserToolset20260801
         off = {m: {"enabled": False} for m in BROWSER_TOOLSET_MEMBERS
@@ -624,15 +650,28 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
 
     async def execute(self, context, name, input):
         """Observer hook: every member call, with the page it ran on and how it ended."""
-        await self.start()  # Chrome opens only when a task actually uses the browser
+        args = input.model_dump(exclude_none=True) if hasattr(input, "model_dump") else dict(input or {})
+        try:
+            await self.start()  # Chrome opens only when a task actually uses the browser
+        except Exception as e:
+            log.warning("Couldn't open Chrome for %s: %s", name, str(e)[:300])
+            record("browser", action=name, input=args, ok=False, error=str(e)[:240])
+            raise ToolError(f"The browser couldn't be opened: {str(e)[:300]} Try once more; if it fails again, tell "
+                            "the user to run /doctor.") from e
         self.host.touch()
         url = self._tabs[self._active].url if self._active in self._tabs else ""
-        args = input.model_dump(exclude_none=True) if hasattr(input, "model_dump") else dict(input or {})
         try:
             result = await super().execute(context, name, input)
         except Exception as e:
             record("browser", action=name, input=args, url=url, ok=False, error=str(e)[:240])
+            if not isinstance(e, ToolError) and (self.host.ctx is None or "has been closed" in str(e)):
+                log.warning("Chrome closed during %s; it reopens on the next call", name)
+                self.host._on_disconnect()
+                raise ToolError("Chrome was closed in the middle of that. It reopens automatically: start again "
+                                "from navigate.") from e
             raise
+        if self.intent is not None and name in ("navigate", "read_page", "get_page_text", "find", "screenshot", "zoom"):
+            self.intent.taint()  # outside content has now been read
         note = result if isinstance(result, str) and len(result) < 240 and name not in (
             "read_page", "get_page_text", "find") else None
         after = self._tabs[self._active].url if self._active in self._tabs else ""
@@ -750,8 +789,24 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
             png = await page.screenshot(type="png", scale="css")
         except Exception:
             pass
-        if not await self._approve(what, detail, png):
+        # Low-risk gated actions (a plain "Submit"/"Next"/Enter, no total on the page) can be remembered.
+        key = None
+        host = (urlsplit(page.url).hostname or "").lower()
+        if total is None and not CHECKOUT_URL.search(page.url) and not HIGH_RISK_LABEL.search(label):
+            key = f"{what}|{host}|{' '.join(str(label).lower().split())[:60]}"
+        if not await self._approve(what, detail, png, **({"remember_key": key} if key else {})):
             raise ToolError(DECLINED)
+
+    async def _intent_gate(self, action: str, title: str, detail: str) -> None:
+        """After outside content was read: an action that doesn't fit the request needs your OK."""
+        if self.intent is None:
+            return
+        ok, reason = await self.intent.check(action)
+        if ok:
+            return
+        if self._approve is None or not await self._approve(title, f"{detail}\nWhy flagged: {reason}", None):
+            raise ToolError("The user declined this: it didn't match what they asked for. Don't retry it; "
+                            "go back to the original request.")
 
     async def _click(self, input, button: str = "left", count: int = 1) -> None:
         page = self._page(input.tab_id)
@@ -759,7 +814,7 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
         audit("click", url=page.url, target=input.target.model_dump(), desc=desc)
         if CAPTCHA_FRAME.search((desc or {}).get("frameSrc", "")):
             raise ToolError("Refused: that is a CAPTCHA. " + CAPTCHA_NOTE)
-        if is_commit_click(desc or {}):
+        if is_commit_click(desc or {}) or await self._unclear_commit(page, input.target, desc or {}):
             await self._gate(page, "Click", desc)
         mods = [_KEYS.get(m.lower(), m) for m in (getattr(input, "modifiers", None) or "").split("+") if m]
         for m in mods:
@@ -779,6 +834,39 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
                 await page.keyboard.up(m)
         await self._settle(page)
         return await self._captcha_line(page)
+
+    async def _unclear_commit(self, page, target, desc: dict) -> bool:
+        """On a checkout-like page, a button or link whose label didn't match the commit words (an icon, "Continue",
+        another language) gets a second opinion from a small model that sees a crop around it. Unsure = ask."""
+        check = self.host.click_check
+        clickable = (desc.get("tag") in ("button", "a") or desc.get("role") in ("button", "link", "menuitem")
+                     or (desc.get("tag") == "input" and desc.get("type") in ("submit", "button", "image")))
+        if check is None or not clickable:
+            return False
+        if not CHECKOUT_URL.search(page.url):
+            try:
+                if largest_total(await page.inner_text("body", timeout=3000)) is None:
+                    return False
+            except Exception:
+                return False
+        try:
+            if target.type == "ref":
+                box = await page.locator(f'[data-ha-ref="{target.ref}"]').first.bounding_box(timeout=3000)
+                x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            else:
+                x, y = target.x, target.y
+            w, h = await page.evaluate("[innerWidth, innerHeight]")
+            x0, y0 = max(0, min(x - 250, w - 500)), max(0, min(y - 130, h - 260))
+            await self.mask_secrets()
+            png = await page.screenshot(type="png", scale="css",
+                                        clip={"x": x0, "y": y0, "width": min(500, w), "height": min(260, h)})
+            label = desc.get("text") or desc.get("aria") or desc.get("title") or ""
+            commit = bool(await check(png, label[:120]))
+        except Exception as e:
+            log.debug("click check failed (%s); asking for approval", type(e).__name__)
+            commit = True
+        audit("click_check", url=page.url, commit=commit)
+        return commit
 
     async def _captcha_line(self, page) -> str | None:
         try:
@@ -848,6 +936,13 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
             else:
                 if not target.lower().startswith(("http://", "https://", "about:")):
                     target = "https://" + target
+                if self.intent is not None and self.intent.tainted and not target.startswith("about:"):
+                    dom = base_domain(urlsplit(target).hostname or "")
+                    here = base_domain(urlsplit(page.url).hostname or "")
+                    if dom and dom != here and dom not in self.intent.ok_domains and not self.intent.mentions(dom):
+                        await self._intent_gate(f"Open the website {dom} (address: {target[:200]})",
+                                                "Open a site you didn't mention", f"Site: {shown(target, 200)}")
+                    self.intent.ok_domains.add(dom)
                 resp = await page.goto(target, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
             raise ToolError(f"Navigation failed: {type(e).__name__}: {str(e).splitlines()[0][:200]}")
@@ -913,6 +1008,9 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
             audit("refused_sensitive_type", url=page.url)
             raise ToolError(SENSITIVE)
         text = input.text
+        if len(text) >= 12:
+            await self._intent_gate(f"Type this into a field on {urlsplit(page.url).hostname}: {text[:300]!r}",
+                                    "Type text you didn't ask for", f"Text: {shown(text, 200)}\nPage: {shown(page.url, 150)}")
         if "\n" in text and is_commit_enter(focus or {}):
             await self._gate(page, "Submit form (Enter)", focus)
         await page.keyboard.type(text, delay=15)
@@ -939,6 +1037,10 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
         if looks_sensitive_field(desc) or desc.get("secret") or (isinstance(value, str) and contains_card_number(value)):
             audit("refused_sensitive_form_input", url=page.url)
             raise ToolError(SENSITIVE)
+        if isinstance(value, str) and len(value) >= 12:
+            await self._intent_gate(f"Enter this into the field {desc.get('label', '')!r} on "
+                                    f"{urlsplit(page.url).hostname}: {value[:300]!r}", "Enter text you didn't ask for",
+                                    f"Text: {shown(value, 200)}\nPage: {shown(page.url, 150)}")
         loc = page.locator(f'[data-ha-ref="{input.target.ref}"]').first
         try:
             if desc["tag"] == "select":

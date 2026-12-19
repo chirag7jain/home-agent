@@ -43,6 +43,7 @@ class Watch:
     last_summary: str = ""
     runs: int = 0
     failures: int = 0
+    retry_after: float | None = None  # circuit breaker: no checks before this time after repeated failures
     created: float = field(default_factory=time.time)
 
     def describe(self, tz: ZoneInfo) -> str:
@@ -100,6 +101,8 @@ class WatchStore:
     def is_due(self, w: Watch, now: datetime) -> bool:
         if w.status != "active":
             return False
+        if w.retry_after and now.timestamp() < w.retry_after:
+            return False  # paused after repeated failures; one probe when the cool-down ends
         last = datetime.fromtimestamp(w.last_run, self.tz) if w.last_run else None
         for t in w.daily_at:
             h, m = _hm(t)
@@ -117,6 +120,8 @@ class WatchStore:
         return False
 
 
+BREAKER_AFTER, BREAKER_BASE_S, BREAKER_MAX_S = 3, 30 * 60, 6 * 3600
+
 Verdict = dict  # {"found": bool, "summary": str, "fingerprint": str, "url": str | None} or {"error": str}
 
 
@@ -126,9 +131,18 @@ def decide(w: Watch, verdict: Verdict, now_ts: float | None = None) -> str | Non
     w.last_run = now_ts if now_ts is not None else time.time()
     if "error" in verdict:
         w.failures += 1
-        return (f"⚠️ Watch #{w.id} ({w.title}) failed 3 checks in a row: {verdict['error'][:200]}. "
-                "It keeps trying; /watches to pause it.") if w.failures == 3 else None
-    w.failures = 0
+        if w.failures < BREAKER_AFTER:
+            return None
+        # Circuit open: stop hammering a broken site. Cool-down doubles each time the probe fails again.
+        cooldown = min(BREAKER_BASE_S * 2 ** (w.failures - BREAKER_AFTER), BREAKER_MAX_S)
+        w.retry_after = w.last_run + cooldown
+        if w.failures > BREAKER_AFTER:
+            return None  # already told you; stay quiet until it recovers
+        return (f"⚠️ Watch #{w.id} ({w.title}) failed 3 checks in a row: {verdict['error'][:200]}\n"
+                f"I've paused it for {cooldown // 60:.0f} min and will then try once; the pause doubles while it "
+                "keeps failing (up to 6 h). “Check now” tries right away.")
+    recovered = w.failures >= BREAKER_AFTER
+    w.failures, w.retry_after = 0, None
     fp = (verdict.get("fingerprint") or verdict.get("summary") or "").strip()[:500]
     changed = fp != (w.last_fingerprint or "")
     w.last_fingerprint, w.last_summary = fp, verdict.get("summary", "")[:1000]
@@ -136,7 +150,7 @@ def decide(w: Watch, verdict: Verdict, now_ts: float | None = None) -> str | Non
     send = (w.notify == "every" or (w.notify == "change" and changed)
             or (w.notify == "found" and found and fp != (w.notified_fingerprint or "")))
     if not send:
-        return None
+        return f"✅ Watch #{w.id} ({w.title}) is working again. Latest: {w.last_summary[:300]}" if recovered else None
     w.notified_fingerprint = fp
     head = "🎯" if found else "🔎"
     url = f"\n{verdict['url']}" if verdict.get("url") else ""

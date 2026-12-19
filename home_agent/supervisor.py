@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -186,6 +187,32 @@ Rules:
 
 Finish with a line starting "SUMMARY:" (what you built and how to use it, two or three sentences) and a line
 "RISK: low", "RISK: medium" or "RISK: high"."""
+
+
+# Folders the fixer and its tests must never read.
+PRIVATE_DIRS = ("~/.home-agent", "~/.ssh", "~/.aws", "~/.gnupg", "~/.config", "~/.netrc", "~/Library/Keychains",
+                "~/Library/Application Support/Google", "~/Library/Cookies")
+
+
+def write_test_runner(path: Path, py: str, sandbox: bool = True) -> bool:
+    """Write the test wrapper script. Returns whether it uses the macOS sandbox."""
+    sandbox = sandbox and shutil.which("sandbox-exec") is not None
+    home = str(Path.home())
+    denied = " ".join(f'(subpath "{d.replace("~", home, 1)}")' for d in PRIVATE_DIRS)
+    profile = ('(version 1)(allow default)(deny network*)(allow network* (local ip "localhost:*"))'
+               '(allow network* (remote ip "localhost:*"))(allow network* (remote unix-socket))'
+               f"(deny file-read* {denied})(deny file-write* {denied})")
+    wrap = f"sandbox-exec -p '{profile}' " if sandbox else ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"""#!/bin/sh
+# Written by the supervisor. Runs the tests for a proposed fix with an empty environment (no API key or bot token)
+# and its own throwaway data folder{'; sandboxed: no network except localhost, no access to private folders' if sandbox else ''}.
+T=$(mktemp -d)
+exec env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" TMPDIR="$T" HOME_AGENT_DIR="$T/home-agent" \\
+  {wrap}"{py}" -m pytest -q -x -p no:cacheprovider "$@"
+""")
+    path.chmod(0o755)
+    return sandbox
 
 
 class Telegram:
@@ -599,15 +626,18 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     py = sys.executable
     claude = shutil.which(s.fixer_claude) or s.fixer_claude
-    # Tests run through a tiny wrapper with a space-free path, so Claude Code's permission rule is exact.
+    # Tests run through a wrapper: empty environment, and on macOS a sandbox with no network (except localhost)
+    # and no access to your secrets. A fix is untrusted code until you approve it, and tests execute it.
     run_tests = HOME_DIR / "run" / "run-tests"
-    run_tests.parent.mkdir(parents=True, exist_ok=True)
-    run_tests.write_text(f'#!/bin/sh\nexec "{py}" -m pytest -q -x -p no:cacheprovider "$@"\n')
-    run_tests.chmod(0o755)
+    sandboxed = write_test_runner(run_tests, py, sandbox=True)
+    if sandboxed and subprocess.run([str(run_tests), "--version"], capture_output=True, timeout=120).returncode != 0:
+        log.warning("The sandboxed test runner doesn't work on this Mac; running fixer tests without the sandbox")
+        sandboxed = write_test_runner(run_tests, py, sandbox=False)
     test_cmd = [str(run_tests)]
+    private = ",".join(f"{tool}({d}/**)" for tool in ("Read", "Edit") for d in PRIVATE_DIRS)
     claude_cmd = [claude, "-p", "--permission-mode", "acceptEdits", "--max-turns", "100",
                   "--allowedTools", f"Read,Edit,Write,Glob,Grep,Bash({run_tests}),Bash({run_tests} *)",
-                  "--disallowedTools", "WebFetch,WebSearch"]  # prompt goes on stdin
+                  "--disallowedTools", f"WebFetch,WebSearch,{private}"]  # prompt goes on stdin
     # Claude Code gets no bot token or other secrets; only what it needs to run.
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL")}
     if s.fixer_use_api_key:

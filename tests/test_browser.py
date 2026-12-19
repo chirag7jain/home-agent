@@ -194,15 +194,13 @@ def test_captcha_and_otp(tmp_path, server):
 
 def test_attach_to_normally_started_chrome(tmp_path, server):
     """attach mode: Chrome is started as a normal app, the agent attaches, and Chrome outlives the agent."""
-    import socket
     import subprocess
-    import urllib.request
 
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    from home_agent.browser import _profile_chromes
+
     s = settings(tmp_path)
-    s.browser_mode, s.chrome_path, s.cdp_port, s.chrome_args = "attach", CHROME, port, ["--headless=new"]
+    s.browser_mode, s.chrome_path, s.chrome_args = "attach", CHROME, ["--headless=new"]
+    profile = str(s.browser_profile_dir)
 
     async def go():
         b = HomeBrowser(s, lambda *a: asyncio.sleep(0, result=True))
@@ -220,15 +218,15 @@ def test_attach_to_normally_started_chrome(tmp_path, server):
         finally:
             await b.close()
         # Chrome is still running after the agent disconnects; a new agent attaches to the same one.
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as r:
-            assert r.status == 200
+        before = _profile_chromes(profile)
+        assert before
         b2 = HomeBrowser(s, None)
         await b2.start()
         urls = [p.url for p in b2._ctx.pages]  # the earlier tab is still open in the shared Chrome
         await b2.close()
-        assert any("index.html" in u for u in urls)
+        assert any("index.html" in u for u in urls) and [p for p, _ in _profile_chromes(profile)] == [p for p, _ in before]
 
     try:
         asyncio.run(go())
     finally:
-        subprocess.run(["pkill", "-f", f"remote-debugging-port={port}"])
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])

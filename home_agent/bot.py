@@ -14,7 +14,7 @@ from telegram.constants import ChatAction
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .agent import Agent
-from .approvals import Broker
+from .approvals import AllowStore, Broker
 from .audit import audit, init_audit
 from .browser import BrowserHost
 from .config import load_settings
@@ -66,10 +66,14 @@ class TelegramTransport:
         for i in range(0, len(text), 3900):
             await self.app.bot.send_message(self.chat_id, text[i : i + 3900])
 
-    async def send_approval(self, request_id: str, text: str, image_png: bytes | None) -> None:
+    async def send_approval(self, request_id: str, text: str, image_png: bytes | None, remember: bool = False) -> None:
         text = self.tag + text
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve", callback_data=f"ok:{request_id}"),
-                                    InlineKeyboardButton("❌ Decline", callback_data=f"no:{request_id}")]])
+        rows = [[InlineKeyboardButton("✅ Approve", callback_data=f"ok:{request_id}"),
+                 InlineKeyboardButton("❌ Decline", callback_data=f"no:{request_id}")]]
+        if remember:  # low-risk actions only
+            rows.append([InlineKeyboardButton("✅ For this session", callback_data=f"oks:{request_id}"),
+                         InlineKeyboardButton("✅ Always here", callback_data=f"oka:{request_id}")])
+        kb = InlineKeyboardMarkup(rows)
         if image_png:
             await self.app.bot.send_photo(self.chat_id, io.BytesIO(image_png), caption=text[:1000], reply_markup=kb)
         else:
@@ -133,10 +137,22 @@ class Bot:
         self.app = (Application.builder().token(self.s.telegram_bot_token).concurrent_updates(True)
                     .post_init(self._post_init).post_shutdown(self._post_shutdown).build())
         self.brokers: dict[int, Broker] = {}
+        self.allow = AllowStore(_HOME / "always_allow.json")
         self.running: dict[int, RunningTask] = {}  # task number -> task
         self._task_no = itertools.count(1)
         self.slots = asyncio.Semaphore(max(1, self.s.max_parallel_tasks))
-        self.watch_runner = WatchRunner(self.watches, self.agent.run_check, self._watch_alert, self.slots)
+        self._checks = 0
+
+        async def counted_check(w):
+            self._checks += 1
+            self._report_load()
+            try:
+                return await self.agent.run_check(w)
+            finally:
+                self._checks -= 1
+                self._report_load()
+
+        self.watch_runner = WatchRunner(self.watches, counted_check, self._watch_alert, self.slots)
 
         self.allowed = {self.s.telegram_user_id, *self.s.shared_users}
         owner = filters.User(user_id=sorted(self.allowed))  # "owner" filter = everyone allowed to use the bot
@@ -148,6 +164,9 @@ class Bot:
         a(CommandHandler("task", self.cmd_task, filters=owner))
         a(CommandHandler("build", self.cmd_build, filters=filters.User(user_id=self.s.telegram_user_id)))
         a(CommandHandler("fixes", self.cmd_fixes, filters=owner))
+        a(CommandHandler("search", self.cmd_search, filters=owner))
+        a(CommandHandler("allowed", self.cmd_allowed, filters=owner))
+        a(CommandHandler("doctor", self.cmd_doctor, filters=filters.User(user_id=self.s.telegram_user_id)))
         a(CommandHandler("memory", self.cmd_memory, filters=owner))
         a(CommandHandler("forget", self.cmd_forget, filters=owner))
         a(CommandHandler("reminders", self.cmd_reminders, filters=owner))
@@ -179,7 +198,7 @@ class Bot:
         await self.host.close()
 
     def _make_broker(self, chat_id: int, tag: str = "", prefix: str = "") -> Broker:
-        b = Broker(TelegramTransport(self.app, chat_id, tag), self.s.approval_timeout_s, prefix)
+        b = Broker(TelegramTransport(self.app, chat_id, tag), self.s.approval_timeout_s, prefix, self.allow)
         name = self.s.shared_users.get(chat_id)
         if name:  # a friend's chat: tell the owner about every approval they answer
             async def fyi(text: str, name=name) -> None:
@@ -192,6 +211,10 @@ class Bot:
         if chat_id not in self.brokers:
             self.brokers[chat_id] = self._make_broker(chat_id)
         return self.brokers[chat_id]
+
+    def _report_load(self) -> None:
+        """Tell the supervisor how much is running, so it only restarts when nothing is."""
+        self.changes.status(len(self.running) + getattr(self, "_checks", 0))
 
     def speaker(self, chat_id: int) -> str | None:
         return self.s.shared_users.get(chat_id)
@@ -231,11 +254,11 @@ class Bot:
         title = " ".join(text.split())[:50]
         task = asyncio.create_task(self._run(no, chat_id, text, broker))
         self.running[no] = RunningTask(no, chat_id, title, task, broker, time.time())
-        self.changes.status(len(self.running))
+        self._report_load()
 
         def finished(t: asyncio.Task, no=no) -> None:
             self.running.pop(no, None)
-            self.changes.status(len(self.running))
+            self._report_load()
             if t.cancelled():  # stopped before it got going: _run never ran, so say so here
                 asyncio.ensure_future(broker.transport.send_text("Stopped."))
 
@@ -308,10 +331,13 @@ class Bot:
             except Exception:
                 pass
             return
-        ok = any(r.broker.resolve_approval(request_id, verb == "ok") for r in list(self.running.values()))
-        ok = ok or self.broker(q.message.chat.id).resolve_approval(request_id, verb == "ok")
-        await q.answer("Approved" if verb == "ok" else "Declined")
-        label = ("✅ Approved" if verb == "ok" else "❌ Declined") if ok else "(expired)"
+        yes = verb in ("ok", "oks", "oka")
+        scope = {"oks": "session", "oka": "always"}.get(verb)
+        ok = any(r.broker.resolve_approval(request_id, yes, scope) for r in list(self.running.values()))
+        ok = ok or self.broker(q.message.chat.id).resolve_approval(request_id, yes, scope)
+        await q.answer("Approved" if yes else "Declined")
+        how = {"session": " for this session", "always": ", always here"}.get(scope, "")
+        label = (f"✅ Approved{how}" if yes else "❌ Declined") if ok else "(expired)"
         try:
             await q.edit_message_reply_markup(InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data="x")]]))
         except Exception:
@@ -365,6 +391,30 @@ class Bot:
             state = "waiting for your answer" if r.broker.has_open_question() else f"running {mins} min"
             kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"🛑 Stop #{r.no}", callback_data=f"tstop:{r.no}")]])
             await update.message.reply_text(f"#{r.no} · {r.title} ({state})", reply_markup=kb)
+
+    async def cmd_search(self, update: Update, ctx) -> None:
+        query = " ".join(ctx.args)
+        if not query:
+            await update.message.reply_text("Usage: /search <words>, e.g. /search sushi reservation")
+            return
+        hits = self.agent.history.search(update.effective_chat.id, query)
+        text = "\n\n".join(f"{h['when']} · {h['who']}\n{h['text']}" for h in hits) or "Nothing found."
+        await update.message.reply_text(text[:3900])
+
+    async def cmd_allowed(self, update: Update, ctx) -> None:
+        if ctx.args and ctx.args[0].lower() == "clear":
+            await update.message.reply_text(f"Forgot {self.allow.clear()} remembered approval(s).")
+            return
+        items = [f"• always: {k.replace('|', ' · ')}" for k in self.allow.always()]
+        items += [f"• this session: {k.replace('|', ' · ')}" for k in sorted(self.allow.session)]
+        await update.message.reply_text("\n".join(items)[:3900] or "Nothing is remembered; every gated action asks.")
+
+    async def cmd_doctor(self, update: Update, ctx) -> None:
+        from .doctor import format_checks, run_checks
+
+        await update.message.reply_text("Checking…")
+        checks = await asyncio.to_thread(run_checks)
+        await update.message.reply_text(format_checks(checks)[:3900])
 
     async def cmd_build(self, update: Update, ctx) -> None:
         text = " ".join(ctx.args)

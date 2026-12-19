@@ -11,16 +11,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from home_agent import audit as audit_mod
-from home_agent.browser import BrowserHost, _devtools_up
+from home_agent.browser import BrowserHost
 from home_agent.logging_setup import setup_logging
 
 from .test_secure_fill import CHROME, settings
 
 
-class FakeElectron(BaseHTTPRequestHandler):
+class FakeDevTools(BaseHTTPRequestHandler):
+    """Another program answering DevTools on a port, looking just like a Chrome."""
+
     def do_GET(self):
-        body = json.dumps({"Browser": "Chrome/120.0", "User-Agent": "Mozilla/5.0 Electron/28.0.0",
-                           "webSocketDebuggerUrl": "ws://127.0.0.1/devtools/browser/x"}).encode()
+        body = json.dumps({"Browser": "Chrome/140.0", "User-Agent": "Mozilla/5.0 Chrome/140.0",
+                           "webSocketDebuggerUrl": "ws://127.0.0.1/devtools/browser/not-ours"}).encode()
         self.send_response(200)
         self.end_headers()
         self.wfile.write(body)
@@ -35,36 +37,146 @@ def free_port():
         return s.getsockname()[1]
 
 
-@pytest.mark.skipif(not CHROME, reason="no Chrome available")
-def test_port_taken_by_another_app_is_skipped(tmp_path):
-    port = free_port()
-    squatter = ThreadingHTTPServer(("127.0.0.1", port), FakeElectron)
-    threading.Thread(target=squatter.serve_forever, daemon=True).start()
-    assert not _devtools_up(port)  # an Electron app isn't mistaken for Chrome
+def attach_settings(tmp_path):
     s = settings(tmp_path)
-    s.browser_mode, s.chrome_path, s.cdp_port, s.chrome_args = "attach", CHROME, port, ["--headless=new"]
+    s.browser_mode, s.chrome_path, s.chrome_args = "attach", CHROME, ["--headless=new"]
+    return s, str(s.browser_profile_dir)
+
+
+def wait_for(cond, seconds=15):
+    import time as _time
+
+    end = _time.time() + seconds
+    while _time.time() < end:
+        if cond():
+            return True
+        _time.sleep(0.25)
+    return False
+
+
+@pytest.mark.skipif(not CHROME, reason="no Chrome available")
+def test_never_attaches_to_another_programs_debug_port(tmp_path):
+    """What happened on the Mac: an older agent Chrome asked for port 9222, but another program already had it.
+    That Chrome runs with the port on its command line while the port answers for someone else."""
+    from home_agent.browser import _profile_chromes
+
+    port = free_port()
+    squatter = ThreadingHTTPServer(("127.0.0.1", port), FakeDevTools)
+    threading.Thread(target=squatter.serve_forever, daemon=True).start()
+    s, profile = attach_settings(tmp_path)
+    subprocess.Popen([CHROME, "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+                      "--no-first-run", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    assert wait_for(lambda: _profile_chromes(profile))
+    old_pid = _profile_chromes(profile)[0][0]
+
+    async def go():
+        host = BrowserHost(s)
+        lane = host.new_lane()
+        await lane.start()  # must not talk to the squatter: closes the stuck Chrome and starts its own
+        await lane.active_page().goto("about:blank")
+        now = _profile_chromes(profile)
+        assert now and old_pid not in [p for p, _ in now] and all(prt != port for _, prt in now)
+        await host.close()
+
+    try:
+        asyncio.run(go())
+    finally:
+        squatter.shutdown()
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])
+
+
+@pytest.mark.skipif(not CHROME, reason="no Chrome available")
+def test_running_agent_chrome_is_adopted(tmp_path):
+    """An agent Chrome that's already running and reachable (any port) is attached to, not replaced."""
+    from home_agent.browser import _profile_chromes
+
+    s, profile = attach_settings(tmp_path)
+    subprocess.Popen([CHROME, "--headless=new", f"--remote-debugging-port={free_port()}", f"--user-data-dir={profile}",
+                      "--no-first-run", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    assert wait_for(lambda: _profile_chromes(profile)) and wait_for(lambda: True, 2) is True
+    before = _profile_chromes(profile)
 
     async def go():
         host = BrowserHost(s)
         lane = host.new_lane()
         await lane.start()
-        state = json.loads((tmp_path / "chrome.json").read_text())
-        assert state["port"] != port and _devtools_up(state["port"])
+        assert _profile_chromes(profile) == before  # same Chrome, nothing new started
         await host.close()
-        # Restart: re-attaches to the same Chrome it started (same pid), not a new one.
-        host2 = BrowserHost(s)
-        lane2 = host2.new_lane()
-        await lane2.start()
-        assert json.loads((tmp_path / "chrome.json").read_text()) == state
-        await host2.close()
-        return state
 
     try:
-        state = asyncio.run(go())
+        asyncio.run(go())
     finally:
-        squatter.shutdown()
-        subprocess.run(["pkill", "-f", f"user-data-dir={s.browser_profile_dir}"])
-    assert state
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])
+
+
+@pytest.mark.skipif(not CHROME, reason="no Chrome available")
+def test_leftover_agent_chrome_without_debugging_is_replaced(tmp_path):
+    from home_agent.browser import _profile_chromes
+
+    s, profile = attach_settings(tmp_path)
+    subprocess.Popen([CHROME, "--headless=new", f"--user-data-dir={profile}", "--no-first-run", "about:blank"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    assert wait_for(lambda: _profile_chromes(profile))
+    old = _profile_chromes(profile)[0][0]
+
+    async def go():
+        host = BrowserHost(s)
+        lane = host.new_lane()
+        await lane.start()
+        assert old not in [p for p, _ in _profile_chromes(profile)]
+        await host.close()
+
+    try:
+        asyncio.run(go())
+    finally:
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])
+
+
+@pytest.mark.skipif(not CHROME, reason="no Chrome available")
+def test_recovers_when_chrome_is_quit_between_and_during_tasks(tmp_path):
+    from anthropic.types.beta import BetaToolUseBlock
+
+    from home_agent.browser import _profile_chromes
+
+    s, profile = attach_settings(tmp_path)
+    n = [0]
+
+    async def call(lane, name, **inp):
+        n[0] += 1
+        res = await lane.tool_result(BetaToolUseBlock(id=f"t{n[0]}", type="tool_use", name=name, input=inp,
+                                                      toolset_name="browser"))
+        return bool(res.get("is_error")), " ".join(c.get("text", "") for c in res["content"] if isinstance(c, dict))
+
+    async def quit_chrome():
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])  # like pressing Cmd-Q
+        for _ in range(40):
+            if not _profile_chromes(profile):
+                return
+            await asyncio.sleep(0.25)
+
+    async def go():
+        host = BrowserHost(s)
+        lane = host.new_lane()
+        assert not (await call(lane, "navigate", url="about:blank"))[0]
+        await lane.close()
+        await quit_chrome()                                   # quit between tasks
+        lane2 = host.new_lane()
+        err, out = await call(lane2, "navigate", url="about:blank")
+        assert not err, out                                   # the next task just gets a new Chrome
+        await quit_chrome()                                   # quit in the middle of a task
+        err, out = await call(lane2, "get_page_text")
+        if err:                                               # at most one clear, retryable error
+            assert "reopens automatically" in out or "No page is open" in out
+        err, out = await call(lane2, "navigate", url="about:blank")
+        assert not err, out
+        await host.close()
+
+    try:
+        asyncio.run(go())
+    finally:
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])
 
 
 def test_logs_rotate_and_redact(tmp_path):
@@ -72,7 +184,7 @@ def test_logs_rotate_and_redact(tmp_path):
     flt.redact = lambda t: t.replace("Hunter2-secret", "[hidden]")
     log = logging.getLogger("home_agent.test")
     try:
-        raise ValueError("card 4111 1111 1111 1111 and Hunter2-secret and sk-ant-api03-abcdefghijklmnop")
+        raise ValueError("card 4111 1111 1111 1111 and Hunter2-secret and sk-ant-api03-abcdef")
     except ValueError:
         log.exception("task failed")
     for i in range(200):
@@ -82,7 +194,7 @@ def test_logs_rotate_and_redact(tmp_path):
     assert "home-agent.log.1" in files and "home-agent.log.2" in files and "home-agent.log.3" not in files
     errors = (logs / "errors.log").read_text()
     assert "task failed" in errors and "ValueError" in errors
-    for secret in ("4111", "Hunter2-secret", "abcdefghijklmnop"):
+    for secret in ("4111", "Hunter2-secret", "api03-abcdef"):
         assert secret not in errors
     for h in list(logging.getLogger().handlers):
         logging.getLogger().removeHandler(h)
@@ -99,73 +211,6 @@ def test_audit_rotates(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not CHROME, reason="no Chrome available")
-def test_leftover_agent_chrome_without_port_is_replaced(tmp_path):
-    """Your case: an older agent Chrome holds the profile with no DevTools port, so a new one exits at once."""
-    import time as _time
-
-    from home_agent.browser import _profile_chromes
-
-    s = settings(tmp_path)
-    s.browser_mode, s.chrome_path, s.cdp_port, s.chrome_args = "attach", CHROME, free_port(), ["--headless=new"]
-    profile = str(s.browser_profile_dir)
-    subprocess.Popen([CHROME, "--headless=new", f"--user-data-dir={profile}", "--no-first-run", "about:blank"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    for _ in range(40):
-        if _profile_chromes(profile):
-            break
-        _time.sleep(0.25)
-    old = _profile_chromes(profile)
-    assert old and old[0][1] is None
-
-    async def go():
-        host = BrowserHost(s)
-        lane = host.new_lane()
-        await lane.start()  # closes the leftover, starts a fresh one with a port
-        now = _profile_chromes(profile)
-        assert old[0][0] not in [p for p, _ in now] and any(port for _, port in now)
-        await host.close()
-
-    try:
-        asyncio.run(go())
-    finally:
-        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])
-
-
-@pytest.mark.skipif(not CHROME, reason="no Chrome available")
-def test_running_agent_chrome_with_port_is_adopted(tmp_path):
-    """An agent Chrome started by an older version (with a port, but no chrome.json) is attached to, not replaced."""
-    import time as _time
-
-    from home_agent.browser import _profile_chromes
-
-    port = free_port()
-    s = settings(tmp_path)
-    s.browser_mode, s.chrome_path, s.cdp_port, s.chrome_args = "attach", CHROME, free_port(), ["--headless=new"]
-    profile = str(s.browser_profile_dir)
-    subprocess.Popen([CHROME, "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
-                      "--no-first-run", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
-    for _ in range(60):
-        if _devtools_up(port):
-            break
-        _time.sleep(0.25)
-    before = _profile_chromes(profile)
-
-    async def go():
-        host = BrowserHost(s)
-        lane = host.new_lane()
-        await lane.start()
-        assert json.loads((tmp_path / "chrome.json").read_text())["port"] == port
-        assert _profile_chromes(profile) == before  # same Chrome, nothing new started
-        await host.close()
-
-    try:
-        asyncio.run(go())
-    finally:
-        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])
-
-
-@pytest.mark.skipif(not CHROME, reason="no Chrome available")
 def test_chrome_opens_only_when_used_and_closes_when_idle(tmp_path, monkeypatch):
     import time as _time
 
@@ -173,10 +218,8 @@ def test_chrome_opens_only_when_used_and_closes_when_idle(tmp_path, monkeypatch)
 
     from home_agent.browser import _profile_chromes
 
-    s = settings(tmp_path)
-    s.browser_mode, s.chrome_path, s.cdp_port, s.chrome_args = "attach", CHROME, free_port(), ["--headless=new"]
+    s, profile = attach_settings(tmp_path)
     s.chrome_idle_close_min = 0.02  # ~1 second, for the test
-    profile = str(s.browser_profile_dir)
 
     async def call(lane, name, **inp):
         return await lane.tool_result(BetaToolUseBlock(id=f"t{_time.time()}", type="tool_use", name=name,

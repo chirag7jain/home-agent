@@ -148,8 +148,9 @@ class CaptureManager:
         data = {k: str(v) for k, v in data.items() if isinstance(v, (str, int, float)) and str(v).strip()}
         now = time.time()
         if self.secrets is not None:
-            for v in data.values():
-                self.secrets.add(v)
+            for k, v in data.items():
+                if k in ("password", "username", "cc-number", "cc-name"):  # not ZIPs or expiry dates
+                    self.secrets.add(v)
         t, staged = self._staged.get(page_host, (now, {}))
         if now - t > 300:
             staged = {}

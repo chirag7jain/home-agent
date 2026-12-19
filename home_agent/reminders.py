@@ -82,7 +82,9 @@ def add_apple_reminder(text: str, due: datetime) -> str:
     tell application "Reminders" to make new reminder with properties {{name:"{safe}", remind me date:d}}
     '''
     try:
-        subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=20)
+        from .config import clean_env
+
+        subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=20, env=clean_env())
         return "Also added to Apple Reminders."
     except Exception as e:  # permission prompt not yet granted, etc.
         return f"Apple Reminders failed ({type(e).__name__}); the Telegram reminder is still set."

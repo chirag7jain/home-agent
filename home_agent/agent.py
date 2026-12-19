@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import time
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
@@ -14,6 +15,8 @@ from . import gcal
 from .approvals import Broker
 from .audit import audit
 from .browser import BrowserHost, HomeBrowser
+from .click_check import make_click_check
+from .intent import IntentGuard
 from .memory import GuardedMemoryTool
 from .observer import Observer, record, start_trace
 from .prompts import system_prompt
@@ -28,6 +31,57 @@ from .watches import NOTIFY_MODES, WATCH_PROMPT, Watch, WatchStore
 Notify = Callable[[str], Awaitable[None]]
 
 
+class HistoryStore:
+    """Recent conversation (text only) per chat, in SQLite, so follow-ups still make sense after a restart."""
+
+    def __init__(self, db_path, keep: int = 20):
+        self.keep = keep
+        self.db = sqlite3.connect(str(db_path), check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, chat_id INTEGER, role TEXT,"
+                        " content TEXT)")
+        # Everything said, searchable (full-text), kept for `archive_days`.
+        self.db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS archive USING fts5(content, chat_id UNINDEXED,"
+                        " role UNINDEXED, ts UNINDEXED)")
+        self.db.commit()
+        self.archive_days = 365
+
+    def search(self, chat_id: int, query: str, limit: int = 8) -> list[dict]:
+        """Past messages matching the words in `query` (all words first, then any word), newest first."""
+        words = re.findall(r"\w{2,}", query.lower())[:8]
+        if not words:
+            return []
+        rows: list = []
+        for joiner in (" AND ", " OR "):
+            match = joiner.join(f'"{w}"*' for w in words)
+            rows = self.db.execute(
+                "SELECT ts, role, snippet(archive, 0, '', '', ' … ', 40) FROM archive WHERE archive MATCH ? "
+                "AND chat_id = ? ORDER BY ts DESC LIMIT ?", (match, chat_id, limit)).fetchall()
+            if rows:
+                break
+        return [{"when": time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts))), "who": role, "text": text}
+                for ts, role, text in rows]
+
+    def load(self, chat_id: int) -> list[dict]:
+        rows = self.db.execute("SELECT role, content FROM history WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+                               (chat_id, self.keep)).fetchall()
+        return [{"role": r, "content": c} for r, c in reversed(rows)]
+
+    def add(self, chat_id: int, user: str, assistant: str) -> None:
+        self.db.executemany("INSERT INTO history (chat_id, role, content) VALUES (?, ?, ?)",
+                            [(chat_id, "user", user), (chat_id, "assistant", assistant)])
+        self.db.execute("DELETE FROM history WHERE chat_id=? AND id NOT IN (SELECT id FROM history WHERE chat_id=?"
+                        " ORDER BY id DESC LIMIT ?)", (chat_id, chat_id, self.keep))
+        now = time.time()
+        self.db.executemany("INSERT INTO archive (content, chat_id, role, ts) VALUES (?, ?, ?, ?)",
+                            [(user, chat_id, "you", now), (assistant, chat_id, "assistant", now + 0.001)])
+        self.db.execute("DELETE FROM archive WHERE CAST(ts AS REAL) < ?", (now - self.archive_days * 86400,))
+        self.db.commit()
+
+    def clear(self, chat_id: int) -> None:
+        self.db.execute("DELETE FROM history WHERE chat_id=?", (chat_id,))
+        self.db.commit()
+
+
 class Agent:
     def __init__(self, settings, host: BrowserHost, desktop, reminders: ReminderStore,
                  watches: WatchStore | None = None, changes=None):
@@ -40,7 +94,9 @@ class Agent:
         self.changes = changes  # queue for code changes built by the supervisor
         self.memory = GuardedMemoryTool(settings.memory_dir)
         self.calendar = gcal.Calendar(settings.timezone) if gcal.available() else None
-        self.history: dict[int, list[dict]] = {}
+        self.history = HistoryStore(settings.db_path)  # survives restarts
+        if host.click_check is None:
+            host.click_check = make_click_check(self.client, settings.classifier_model)
         self.vault = Vault()
         self.observer = Observer(settings, self.client)
         self._learning: set[asyncio.Task] = set()
@@ -48,7 +104,7 @@ class Agent:
             desktop.before_capture = host.mask_all
 
     def reset(self, chat_id: int) -> None:
-        self.history.pop(chat_id, None)
+        self.history.clear(chat_id)
 
     def _function_tools(self, chat_id: int, broker: Broker, browser: HomeBrowser) -> list:
         store, s = self.reminders, self.s
@@ -63,7 +119,10 @@ class Agent:
                 options: Optional 2-4 answer choices shown as buttons; he can also type a free answer.
             """
             audit("ask_user", question=question)
-            return await broker.ask(question, options)
+            answer = await broker.ask(question, options)
+            if browser.intent is not None:
+                browser.intent.note(f"Asked: {question[:200]} / He answered: {answer[:200]}")
+            return answer
 
         @beta_async_tool
         async def set_reminder(when: str, text: str) -> str:
@@ -178,6 +237,20 @@ class Agent:
 
         tools = [ask_user, human_handoff, request_otp, secure_fill, set_reminder, list_reminders, cancel_reminder]
         tools += self._watch_tools(chat_id)
+        history_store = self.history
+
+        @beta_async_tool
+        async def search_history(query: str) -> str:
+            """Search Chirag's past conversations with you (his requests and your final replies) by keywords.
+            Use it when he refers to something from before that isn't in the current conversation.
+
+            Args:
+                query: A few keywords, e.g. "sushi restaurant reservation".
+            """
+            hits = history_store.search(chat_id, query)
+            return "\n".join(f"[{h['when']}] {h['who']}: {h['text']}" for h in hits) or "Nothing found."
+
+        tools.append(search_history)
         if self.changes is not None and chat_id == self.s.telegram_user_id:  # owner only
             changes = self.changes
 
@@ -359,6 +432,18 @@ class Agent:
 
     async def run(self, chat_id: int, text: str, broker: Broker, notify: Notify, speaker: str | None = None) -> str:
         browser = self.host.new_lane(broker.approve)  # this task's own tabs; Chrome opens on first use
+        try:
+            return await self._run(chat_id, text, broker, notify, speaker, browser)
+        finally:  # always release the lane, however the task ends
+            await self._close_lane(browser, keep_tab=True)
+
+    async def _run(self, chat_id: int, text: str, broker: Broker, notify: Notify, speaker: str | None,
+                   browser: HomeBrowser) -> str:
+        # Intent check: once outside content has been read, actions are compared with this request.
+        guard = IntentGuard(self.client, self.s.classifier_model, text) if self.s.intent_check else None
+        browser.intent = guard
+        if guard is not None:
+            broker.vet = guard.vet
         if self.desktop is not None:
             desktop_approver.set(broker.approve)  # desktop clicks in this task ask this task's chat
 
@@ -379,8 +464,8 @@ class Agent:
             extra["betas"] = ["mcp-client-2025-11-20"]
             tools += [{"type": "mcp_toolset", "mcp_server_name": m["name"]} for m in self.s.mcp_servers]
 
-        history = self.history.setdefault(chat_id, [])
-        messages = history[-20:] + [{"role": "user", "content": text}]
+        history = self.history.load(chat_id)
+        messages = history + [{"role": "user", "content": text}]
         audit("task_start", chat=chat_id, text=text)
 
         # Observer: start recording, and feed in approved rules + playbooks that match this task.
@@ -390,6 +475,13 @@ class Agent:
         system = system_prompt(self.s.timezone, self.desktop is not None, self.calendar is not None, speaker)
         if learned:
             system += "\n\n# What you've learned before\n" + learned
+            if guard is not None:
+                guard.context = learned
+        betas = list(extra.pop("betas", []))
+        if self.s.compact_after_steps:
+            betas.append("compact-2026-09-04")
+        if betas:
+            extra["betas"] = betas
 
         runner = self.client.beta.messages.tool_runner(
             model=self.s.model,
@@ -398,11 +490,15 @@ class Agent:
             system=system,
             tools=tools,
             messages=messages,
+            cache_control={"type": "ephemeral"},  # reuse the prompt, tools and earlier steps between turns
             **extra,
         )
-        final_text, last_note = "", 0.0
+        final_text, last_note, steps = "", 0.0, 0
         try:
             async for message in runner:
+                if message.stop_reason == "compaction":
+                    audit("context_compacted", steps=steps)
+                    continue
                 texts = [b.text for b in message.content if b.type == "text" and b.text.strip()]
                 calls = [f"{getattr(b, 'toolset_name', None) or ''}:{b.name}" for b in message.content
                          if b.type in ("tool_use", "server_tool_use")]
@@ -411,12 +507,20 @@ class Agent:
                 for b in message.content:  # browser/computer calls are recorded by the drivers themselves
                     if b.type == "server_tool_use":
                         record("search", tool=b.name, input=b.input)
+                        if guard is not None:
+                            guard.taint()  # search results are outside content too
                     elif b.type == "tool_use" and not getattr(b, "toolset_name", None):
                         record("tool", tool=b.name, input=b.input if b.name != "memory" else
                                {"command": b.input.get("command"), "path": b.input.get("path")})
                 if texts:
                     record("thought", text=texts[-1][:300])
                 if message.stop_reason == "tool_use":
+                    steps += 1
+                    if self.s.compact_after_steps and steps % self.s.compact_after_steps == 0:
+                        try:  # long task: have the older steps (and their screenshots) summarized
+                            runner.compact_before_next_turn()
+                        except Exception as e:
+                            audit("compaction_unavailable", error=repr(e)[:200])
                     if texts and time.monotonic() - last_note > 20:  # occasional progress, not a stream
                         await notify("… " + texts[-1][:300])
                         last_note = time.monotonic()
@@ -426,13 +530,11 @@ class Agent:
             trace.add("correction", text="Chirag stopped the task with /stop before it finished.")
             self._learn_later(trace, "(stopped by Chirag)", broker)
             raise
-        finally:
-            await self._close_lane(browser, keep_tab=True)
 
         final_text = final_text or "Done."
         self._learn_later(trace, final_text, broker)
         # Keep text-only history so follow-ups ("the 7pm one") work without carrying old screenshots.
-        history += [{"role": "user", "content": text}, {"role": "assistant", "content": final_text}]
+        self.history.add(chat_id, text, final_text)
         audit("task_end", chat=chat_id, reply=final_text[:500])
         return final_text
 
