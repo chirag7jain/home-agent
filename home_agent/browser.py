@@ -228,6 +228,46 @@ def _devtools_up(port: int) -> bool:
         info.get("webSocketDebuggerUrl"))
 
 
+def _profile_chromes(profile: str) -> list[tuple[int, int | None]]:
+    """Main Chrome processes started with this --user-data-dir: [(pid, devtools port or None)]."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return []
+    flag = re.compile(rf"--user-data-dir={re.escape(profile)}(\s|$)")
+    found = []
+    for line in out.splitlines():
+        pid_s, _, cmd = line.strip().partition(" ")
+        if not pid_s.isdigit() or not flag.search(cmd) or "--type=" in cmd:  # --type= marks helper processes
+            continue
+        m = re.search(r"--remote-debugging-port=(\d+)", cmd)
+        found.append((int(pid_s), int(m.group(1)) if m else None))
+    return found
+
+
+def _stop_process(pid: int, timeout: float = 10) -> None:
+    import signal
+    import time as _time
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = _time.time() + timeout
+    while _time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        _time.sleep(0.25)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class BrowserHost:
     """The one Chrome shared by all tasks: connection, request guard, capture hook, secrets registry.
 
@@ -244,6 +284,9 @@ class BrowserHost:
         self.capture = None  # CaptureManager: offers to save logins/cards you type yourself
         self.lanes: list["HomeBrowser"] = []
         self._start_lock = asyncio.Lock()
+        self.last_used = 0.0
+        self._idle_task: asyncio.Task | None = None
+        self._idle_check_s = 60.0
 
     @property
     def ctx(self):
@@ -268,6 +311,54 @@ class BrowserHost:
             if self.capture is not None:
                 await self._install_capture()
             self._ctx.on("page", self._on_page)
+            for page in self._ctx.pages:
+                page.on("framenavigated", lambda *_: self.touch())
+            self.touch()
+            if self.settings.chrome_idle_close_min > 0 and self._idle_task is None:
+                self._idle_task = asyncio.create_task(self._close_when_idle())
+
+    def touch(self) -> None:
+        import time as _time
+
+        self.last_used = _time.time()
+
+    async def _close_when_idle(self) -> None:
+        """Quit Chrome once no task has used it for chrome_idle_close_min minutes; it reopens when needed."""
+        import time as _time
+
+        try:
+            while self._ctx is not None:
+                await asyncio.sleep(self._idle_check_s)
+                idle = _time.time() - self.last_used
+                if not self.lanes and idle >= self.settings.chrome_idle_close_min * 60:
+                    log.info("Chrome idle for %.0f min; closing it until it's needed again", idle / 60)
+                    await self.shutdown_chrome()
+                    return
+        finally:
+            self._idle_task = None
+
+    async def shutdown_chrome(self) -> None:
+        """Quit the agent's Chrome (attach mode) or close the launched browser, and drop the connection."""
+        async with self._start_lock:
+            if self._ctx is None:
+                return
+            try:
+                if self.settings.browser_mode == "attach" and self._browser is not None:
+                    cdp = await self._browser.new_browser_cdp_session()
+                    await cdp.send("Browser.close")
+                else:
+                    await self._ctx.close()
+            except Exception:
+                pass
+            self._ctx = None
+            self._browser = None
+            if self._pw is not None:
+                try:
+                    await self._pw.stop()
+                except Exception:
+                    pass
+                self._pw = None
+            (Path(self.settings.browser_profile_dir).parent / "chrome.json").unlink(missing_ok=True)
 
     async def _install_capture(self) -> None:
         from .capture import CAPTURE_JS
@@ -336,6 +427,22 @@ class BrowserHost:
             pass
 
         if port is None:
+            # A Chrome already running on the agent's own profile (e.g. started by an earlier version): adopt it if
+            # it has a DevTools port, otherwise close it so a new one can use the profile. Only Chromes started with
+            # this exact --user-data-dir are touched, never your everyday Chrome.
+            leftovers = await asyncio.to_thread(_profile_chromes, profile)
+            for pid, p in leftovers:
+                if p and await asyncio.to_thread(_devtools_up, p):
+                    port = p
+                    state_file.write_text(json.dumps({"pid": pid, "port": p}))
+                    log.info("Attached to the agent's Chrome already running (pid %s, port %s)", pid, p)
+                    break
+            else:
+                for pid, _ in leftovers:
+                    log.warning("Closing a leftover agent Chrome (pid %s) that has no DevTools port", pid)
+                    await asyncio.to_thread(_stop_process, pid)
+
+        if port is None:
             port = next((p for p in range(self.settings.cdp_port, self.settings.cdp_port + 50) if free(p)), None)
             if port is None:
                 raise RuntimeError(f"No free port in {self.settings.cdp_port}-{self.settings.cdp_port + 49} for Chrome.")
@@ -394,6 +501,9 @@ class BrowserHost:
     async def close(self) -> None:
         for lane in list(self.lanes):
             await lane.close()
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+            self._idle_task = None
         if self._ctx is not None:
             if self.settings.browser_mode == "attach":
                 try:
@@ -432,6 +542,8 @@ class BrowserHost:
         await route.abort("blockedbyclient")
 
     def _on_page(self, page) -> None:
+        self.touch()
+        page.on("framenavigated", lambda *_: self.touch())  # your own browsing there counts as use too
         asyncio.ensure_future(self._adopt(page))
 
     async def _adopt(self, page) -> None:
@@ -512,6 +624,8 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
 
     async def execute(self, context, name, input):
         """Observer hook: every member call, with the page it ran on and how it ended."""
+        await self.start()  # Chrome opens only when a task actually uses the browser
+        self.host.touch()
         url = self._tabs[self._active].url if self._active in self._tabs else ""
         args = input.model_dump(exclude_none=True) if hasattr(input, "model_dump") else dict(input or {})
         try:
@@ -530,7 +644,16 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
         self._approve = approve
 
     # ---- lifecycle -------------------------------------------------------------------------------
+    @property
+    def started(self) -> bool:
+        return bool(self._tabs) and self.host.ctx is not None
+
     async def start(self) -> None:
+        if self.started:
+            return
+        if self._tabs and self.host.ctx is None:  # Chrome was closed while idle: this lane's old tabs are gone
+            self._tabs.clear()
+            self._active = None
         await self.host.start()
         if self._tabs:
             return
@@ -569,14 +692,18 @@ class HomeBrowser(BetaAsyncAbstractBrowserToolset20260801):
             self._active = next(iter(self._tabs), None)
 
     def _page(self, tab_id: str | None):
+        if not self._tabs:
+            raise ToolError("No page is open yet in this task. Use navigate first.")
         tid = tab_id or self._active
         if tid not in self._tabs:
             raise ToolError(f"No tab {tid!r}. Use list_tabs.")
         return self._tabs[tid]
 
     async def _browser_state(self, context: BetaToolsetCallContext) -> BetaBrowserState:
-        await self.start()
         tabs = []
+        if not self.started:  # e.g. a navigate refused by the URL policy: don't open Chrome just to report that
+            changes, self._changes = self._changes, []
+            return BetaBrowserState(tabs=[], state_changes=changes)
         for tid, page in list(self._tabs.items()):
             try:
                 title = await page.title()

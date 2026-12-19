@@ -43,6 +43,7 @@ class Settings:
     browser_mode: str = "attach"
     chrome_path: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     cdp_port: int = 9222
+    chrome_idle_close_min: float = 15  # quit the agent's Chrome after this long unused (0 = keep it open)
     chrome_args: list[str] = field(default_factory=list)
     browser_profile_dir: Path = HOME_DIR / "browser-profile"
     browser_channel: str | None = "chrome"  # use installed Google Chrome; None = bundled Chromium

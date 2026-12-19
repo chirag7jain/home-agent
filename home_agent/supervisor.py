@@ -122,11 +122,13 @@ class Proposal:
     created: float = field(default_factory=time.time)
 
 
-async def run(cmd: list[str], cwd: Path | None = None, timeout: float = 600, env: dict | None = None) -> tuple[int, str]:
+async def run(cmd: list[str], cwd: Path | None = None, timeout: float = 600, env: dict | None = None,
+              stdin: str | None = None) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(cwd) if cwd else None, env=env,
+                                                stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, _ = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin is not None else None), timeout)
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
@@ -358,8 +360,18 @@ class Supervisor:
             await self.notify(f"🛠 Saw an error: {first[:300]}\nWorking on a fix (#{pid}); I'll send it for your OK.")
             prompt = FIX_PROMPT.format(error=err.text[-5000:], test_cmd=" ".join(self.test_cmd),
                                        protected=", ".join(PROTECTED), forbidden=", ".join(FORBIDDEN))
-        code, out = await run([*self.claude_cmd, prompt], cwd=worktree, timeout=2400 if build else 1200,
-                              env=self.claude_env)
+        code, out = await run(self.claude_cmd, cwd=worktree, timeout=2400 if build else 1200,
+                              env=self.claude_env, stdin=prompt)
+        if code != 0 and "SUMMARY:" not in out:  # Claude Code itself didn't run (sign-in, bad option, crash)
+            p.status = "failed"
+            p.summary = out.strip()[-600:] or f"exit code {code}"
+            self.save(p)
+            await self._cleanup(p)
+            if not build:
+                self._cooldown(err.signature, 3600, "fixer failed")
+            await self.notify(f"🛠 #{pid}: Claude Code couldn't run, so nothing was attempted:\n{p.summary}\n"
+                              "(Check `claude` works in Terminal and is signed in.)")
+            return p
         m = re.search(r"SUMMARY:\s*(.+)", out)
         p.summary = (m.group(1).strip() if m else out.strip()[-400:]) or "(no summary)"
         r = re.search(r"RISK:\s*(low|medium|high)", out, re.I)
@@ -587,10 +599,15 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     py = sys.executable
     claude = shutil.which(s.fixer_claude) or s.fixer_claude
-    test_cmd = [py, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]
+    # Tests run through a tiny wrapper with a space-free path, so Claude Code's permission rule is exact.
+    run_tests = HOME_DIR / "run" / "run-tests"
+    run_tests.parent.mkdir(parents=True, exist_ok=True)
+    run_tests.write_text(f'#!/bin/sh\nexec "{py}" -m pytest -q -x -p no:cacheprovider "$@"\n')
+    run_tests.chmod(0o755)
+    test_cmd = [str(run_tests)]
     claude_cmd = [claude, "-p", "--permission-mode", "acceptEdits", "--max-turns", "100",
-                  "--allowedTools", f"Read Edit Write Glob Grep Bash({py} -m pytest:*)",
-                  "--disallowedTools", "WebFetch WebSearch"]
+                  "--allowedTools", f"Read,Edit,Write,Glob,Grep,Bash({run_tests}),Bash({run_tests} *)",
+                  "--disallowedTools", "WebFetch,WebSearch"]  # prompt goes on stdin
     # Claude Code gets no bot token or other secrets; only what it needs to run.
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL")}
     if s.fixer_use_api_key:

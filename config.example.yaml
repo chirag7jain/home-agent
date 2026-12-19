@@ -10,6 +10,7 @@ hard_max_purchase: 500           # USD. Pages showing a bigger total are refused
 
 browser_mode: attach             # Chrome runs as a normal app with its own profile; the agent attaches to it
 cdp_port: 9222                   # local DevTools port (127.0.0.1 only)
+chrome_idle_close_min: 15        # Chrome opens only when a task needs it, and quits after this long unused (0 = never)
 # chrome_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 # browser_mode: launch           # old behaviour: Playwright starts Chrome in automation mode
 browser_channel: chrome          # (launch mode only)

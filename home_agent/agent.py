@@ -344,7 +344,6 @@ class Agent:
         system = (system_prompt(self.s.timezone, False, self.calendar is not None) + WATCH_PROMPT
                   + ("\n\n# What you've learned before\n" + self.observer.context_block(slugs) if slugs else ""))
         try:
-            await browser.start()
             runner = self.client.beta.messages.tool_runner(
                 model=self.s.watch_model, max_tokens=4096, max_iterations=30, system=system,
                 tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 4},
@@ -359,8 +358,7 @@ class Agent:
         return verdict or {"error": "the check ended without reporting a result"}
 
     async def run(self, chat_id: int, text: str, broker: Broker, notify: Notify, speaker: str | None = None) -> str:
-        browser = self.host.new_lane(broker.approve)  # this task's own tabs
-        await browser.start()
+        browser = self.host.new_lane(broker.approve)  # this task's own tabs; Chrome opens on first use
         if self.desktop is not None:
             desktop_approver.set(broker.approve)  # desktop clicks in this task ask this task's chat
 

@@ -40,9 +40,11 @@ Phone (Telegram) ──► bot.py ──► agent.py ── Claude (tool runner)
 
    **About the agent's Chrome:** it's your installed Google Chrome, started as a normal app with its own profile
    (separate from your everyday one), and the agent attaches to it over Chrome's DevTools port on 127.0.0.1:9222.
-   Chrome isn't in automation mode, so sites like Google let you sign in normally. It keeps running when you
-   restart the agent, and you can use the window yourself at any time. Quit it with Cmd-Q when you want; the agent
-   starts it again when needed. Other programs on your Mac could also reach that local port while it's open, so
+   Chrome isn't in automation mode, so sites like Google let you sign in normally. It opens only when a task
+   actually uses the browser (calendar, reminders and search-only questions never open it) and quits after
+   `chrome_idle_close_min` (default 15) minutes unused; your own browsing in it counts as use. Sign-ins saved with
+   "keep me signed in" survive. If an older agent Chrome is still open, the agent takes it over (or closes it if
+   it can't), and it never touches your everyday Chrome. Other programs on your Mac could also reach that local port while it's open, so
    only run software you trust on this laptop. (`browser_mode: launch` in config.yaml brings back the old way.)
 8. **Keep it running**: edit and load `deploy/com.chirag.homeagent.plist` (launchd). Stop the Mac from sleeping
    while it's plugged in (System Settings → Battery → Options → "Prevent automatic sleeping…").

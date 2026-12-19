@@ -482,6 +482,7 @@ class Bot:
             await update.message.reply_text(f"Blocked: {why}")
             return
         await self.host.start()
+        self.host.touch()
         page = await self.host.ctx.new_page()
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
