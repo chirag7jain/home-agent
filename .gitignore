@@ -1,0 +1,37 @@
+# ---- Secrets: never commit ----
+.env
+.env.*
+!.env.example
+*.kdbx
+*.key
+*.pem
+google_client_secret*.json
+google_token*.json
+client_secret*.json
+credentials*.json
+token*.json
+capture_never.json
+
+# ---- Personal config and runtime data (normally in ~/.home-agent; ignored here in case they're copied in) ----
+config.yaml
+!config.example.yaml
+browser-profile/
+memory/
+drafts/
+traces/
+history/
+*.db
+*.sqlite
+*.sqlite3
+audit.jsonl
+*.log
+
+# ---- Python and tooling ----
+.venv/
+.venv.old.*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+_to_delete/
+*.zip

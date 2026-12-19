@@ -1,0 +1,41 @@
+# Copy to ~/.home-agent/config.yaml. Every key is optional.
+
+model: claude-opus-5-5            # or claude-sonnet-5-5 for faster, cheaper runs
+classifier_model: claude-haiku-5-5  # checks desktop clicks; picks which playbooks fit a task
+learner_model: claude-sonnet-5-5    # the observer: turns each run into draft playbooks and rules
+watch_model: claude-sonnet-5-5      # recurring checks ("watches"); each check is one short run
+watch_min_interval: 5               # minutes: the shortest interval a watch may use
+
+hard_max_purchase: 500           # USD. Pages showing a bigger total are refused outright, before you're asked.
+
+browser_mode: attach             # Chrome runs as a normal app with its own profile; the agent attaches to it
+cdp_port: 9222                   # local DevTools port (127.0.0.1 only)
+# chrome_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# browser_mode: launch           # old behaviour: Playwright starts Chrome in automation mode
+browser_channel: chrome          # (launch mode only)
+headless: false                  # (launch mode only)
+viewport: [1280, 860]
+blocked_domains: []              # e.g. [coinbase.com, robinhood.com]
+
+# People you share the bot with (numeric Telegram id: name). Full access to your accounts and data.
+# shared_users:
+#   123456789: Rahul
+
+max_parallel_tasks: 3            # tasks running at once (each gets its own Chrome tabs); more are queued
+
+# Self-fixer and /build (needs Claude Code: npm install -g @anthropic-ai/claude-code, then run `claude` once to log in)
+self_fix: true
+fixer_max_per_day: 5
+fixer_use_api_key: false         # true: Claude Code bills your ANTHROPIC_API_KEY instead of its own login
+
+capture_mode: ask                # logins/cards you type in the agent's Chrome: ask | auto | off
+
+enable_desktop: true             # computer use for native Mac apps
+apple_reminders: true            # also add reminders to macOS Reminders
+
+# Optional: remote MCP servers the API calls for you ("APIs where possible").
+# mcp_servers:
+#   - type: url
+#     name: notion
+#     url: https://mcp.notion.com/mcp
+#     authorization_token: "..."

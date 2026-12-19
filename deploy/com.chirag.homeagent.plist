@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Keeps the agent running while you're logged in. Edit the two paths, then:
+     cp deploy/com.chirag.homeagent.plist ~/Library/LaunchAgents/
+     launchctl load ~/Library/LaunchAgents/com.chirag.homeagent.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.chirag.homeagent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/cj/projects/home-agent/.venv/bin/python</string>
+    <string>-m</string><string>home_agent</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/cj/projects/home-agent</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/home-agent.log</string>
+  <key>StandardErrorPath</key><string>/tmp/home-agent.log</string>
+</dict>
+</plist>

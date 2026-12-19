@@ -1,0 +1,14 @@
+anthropic>=2.23.0
+playwright>=1.48
+python-telegram-bot>=21.6
+pyyaml>=6.0
+keyring>=25.0   # macOS Keychain for the vault
+# desktop control (computer use)
+mss>=9.0
+pyautogui>=0.9.54
+pillow>=10.0
+# Google Calendar
+google-api-python-client>=2.150
+google-auth-oauthlib>=1.2
+# tests
+pytest>=8.0
