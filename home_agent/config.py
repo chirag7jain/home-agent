@@ -54,7 +54,7 @@ class Settings:
     # attach: start Chrome normally (own profile) and attach over its local DevTools port. launch: Playwright starts it.
     browser_mode: str = "attach"
     chrome_path: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    cdp_port: int = 0  # unused: Chrome picks its own port and the agent reads it from the profile folder
+    cdp_port_start: int = 18800  # the agent's Chrome uses the first free port from here (not 9222: others use it)
     chrome_idle_close_min: float = 15  # quit the agent's Chrome after this long unused (0 = keep it open)
     chrome_args: list[str] = field(default_factory=list)
     browser_profile_dir: Path = HOME_DIR / "browser-profile"

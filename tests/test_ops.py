@@ -255,3 +255,58 @@ def test_chrome_opens_only_when_used_and_closes_when_idle(tmp_path, monkeypatch)
         asyncio.run(go())
     finally:
         subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])
+
+
+@pytest.mark.skipif(not CHROME, reason="no Chrome available")
+def test_uses_its_own_port_range_and_clears_stale_locks(tmp_path):
+    import os
+
+    from home_agent.browser import _clear_stale_locks, _profile_chromes
+
+    s, profile = attach_settings(tmp_path)
+    s.cdp_port_start = free_port()
+    # Lock files left behind by a Chrome that died (pid that no longer exists).
+    os.symlink("somehost-999999", tmp_path / "profile" / "SingletonLock")
+    (tmp_path / "profile" / "SingletonCookie").write_text("x")
+
+    async def go():
+        host = BrowserHost(s)
+        lane = host.new_lane()
+        await lane.start()
+        chromes = _profile_chromes(profile)
+        assert chromes and s.cdp_port_start <= chromes[0][1] < s.cdp_port_start + 100
+        # Chrome made its own, live lock; a live owner's files are never removed.
+        assert _clear_stale_locks(profile) == []
+        await host.close()
+
+    try:
+        asyncio.run(go())
+    finally:
+        subprocess.run(["pkill", "-9", "-f", f"user-data-dir={profile}"])
+    assert wait_for(lambda: not _profile_chromes(profile))
+    if os.path.lexists(tmp_path / "profile" / "SingletonLock"):   # killed Chrome leaves its lock: that is stale now
+        assert "SingletonLock" in _clear_stale_locks(profile)
+    assert _clear_stale_locks(profile) == []
+
+
+@pytest.mark.skipif(not CHROME, reason="no Chrome available")
+def test_doctor_browser_check(tmp_path):
+    from home_agent.browser import _profile_chromes
+    from home_agent.doctor import browser_check
+
+    s, profile = attach_settings(tmp_path)
+    s.cdp_port_start = free_port()
+    (tmp_path / "page.html").write_text("<title>Doctor page</title>hello")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), __import__("functools").partial(
+        __import__("http.server").server.SimpleHTTPRequestHandler, directory=str(tmp_path)))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        checks = asyncio.run(browser_check(s, f"http://127.0.0.1:{httpd.server_address[1]}/page.html"))
+        assert [c[0] for c in checks] == ["✅"] * 4 and "Doctor page" in checks[2][2]
+        assert wait_for(lambda: not _profile_chromes(profile))      # it started Chrome, so it closed it
+        s.chrome_path = "/nonexistent/chrome"
+        bad = asyncio.run(browser_check(s))
+        assert bad[-1][0] == "❌" and "start Chrome" in bad[-1][1] and "not found" in bad[-1][2]
+    finally:
+        httpd.shutdown()
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"])

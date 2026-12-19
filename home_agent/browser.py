@@ -261,6 +261,34 @@ def _profile_chromes(profile: str) -> list[tuple[int, int | None]]:
     return found
 
 
+def _clear_stale_locks(profile: str) -> list[str]:
+    """After a crash or force-quit, Chrome leaves Singleton* files in the profile that make the next Chrome think
+    the profile is in use and exit at once. Remove them, but only when the process they name is gone (or isn't a
+    Chrome on this profile). Returns the names removed."""
+    from pathlib import Path
+
+    folder = Path(profile)
+    lock = folder / "SingletonLock"
+    if not (lock.is_symlink() or lock.exists()):
+        return []
+    try:
+        owner = int(os.readlink(lock).rsplit("-", 1)[-1])  # the link target is "<hostname>-<pid>"
+    except (OSError, ValueError):
+        owner = None
+    if owner is not None and owner in [pid for pid, _ in _profile_chromes(profile)]:
+        return []  # a live agent Chrome really owns the profile
+    removed = []
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        f = folder / name
+        try:
+            if f.is_symlink() or f.exists():
+                f.unlink()
+                removed.append(name)
+        except OSError:
+            pass
+    return removed
+
+
 def _stop_process(pid: int, timeout: float = 10) -> None:
     import signal
     import time as _time
@@ -460,7 +488,11 @@ class BrowserHost:
 
             w, h = self.settings.viewport
             last = "no free port"
-            for port in [p for p in range(9222, 9322) if free(p)][:3]:
+            cleared = await asyncio.to_thread(_clear_stale_locks, profile)
+            if cleared:
+                log.info("Removed stale Chrome lock files left by a crash: %s", ", ".join(cleared))
+            first = self.settings.cdp_port_start  # well away from 9222, which other tools commonly use
+            for port in [p for p in range(first, first + 100) if free(p)][:3]:
                 args = [self.settings.chrome_path, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
                         "--no-first-run", "--no-default-browser-check", f"--window-size={w},{h}",
                         *self.settings.chrome_args, "about:blank"]

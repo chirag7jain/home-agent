@@ -9,6 +9,7 @@ watch_min_interval: 5               # minutes: the shortest interval a watch may
 hard_max_purchase: 500           # USD. Pages showing a bigger total are refused outright, before you're asked.
 
 browser_mode: attach             # Chrome runs as a normal app with its own profile; the agent attaches to it
+cdp_port_start: 18800            # local debugging port for the agent's Chrome: first free one from here
 chrome_idle_close_min: 15        # Chrome opens only when a task needs it, and quits after this long unused (0 = never)
 # chrome_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 # browser_mode: launch           # old behaviour: Playwright starts Chrome in automation mode

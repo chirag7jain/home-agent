@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
@@ -22,7 +23,45 @@ def _git(repo: Path, *args) -> tuple[int, str]:
         return 1, ""
 
 
-def run_checks(online: bool = True) -> list[Check]:
+async def browser_check(settings, url: str = "https://example.com") -> list[Check]:
+    """Actually start (or attach to) the agent's Chrome, open a page and read it; report the step that fails."""
+    from .browser import BrowserHost, _profile_chromes
+
+    out: list[Check] = []
+    profile = str(settings.browser_profile_dir)
+    was_running = bool(_profile_chromes(profile)) if settings.browser_mode == "attach" else False
+    host = BrowserHost(settings)
+    step = "start Chrome"
+    try:
+        await asyncio.wait_for(host.start(), 60)
+        how = "attached to the one already running" if was_running else "started"
+        out.append((OK, "Browser: start", how))
+        step = "open a tab"
+        page = await host.ctx.new_page()
+        out.append((OK, "Browser: open a tab", "ok"))
+        step = f"load {url}"
+        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        title = await page.title()
+        out.append((OK, "Browser: load a page", f"“{title[:60]}”"))
+        step = "take a screenshot"
+        await page.screenshot(type="png", scale="css")
+        out.append((OK, "Browser: screenshot", "ok"))
+        await page.close()
+    except Exception as e:
+        first = str(e).splitlines()[0][:220] if str(e) else type(e).__name__
+        out.append((BAD, f"Browser: {step}", first))
+    finally:
+        try:
+            if not was_running and settings.browser_mode == "attach":
+                await host.shutdown_chrome()  # the check started it, so the check closes it
+            await host.close()
+        except Exception:
+            pass
+    return out
+
+
+def run_checks(online: bool = True, browser: bool | None = None) -> list[Check]:
+    """browser: also start Chrome and load a page (defaults to the same as `online`)."""
     from . import config
 
     out: list[Check] = []
@@ -76,6 +115,12 @@ def run_checks(online: bool = True) -> list[Check]:
                 bad = "Authentication" in type(e).__name__ or "PermissionDenied" in type(e).__name__
                 add(BAD if bad else WARN, "Anthropic API key",
                     "rejected. Check ANTHROPIC_API_KEY" if bad else f"couldn't verify ({type(e).__name__})")
+
+    if settings and (online if browser is None else browser):
+        try:
+            out.extend(asyncio.run(browser_check(settings)))
+        except Exception as e:
+            add(BAD, "Browser check", f"{type(e).__name__}: {e}")
 
     try:
         import keyring
