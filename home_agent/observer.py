@@ -121,7 +121,7 @@ LEARN_TOOL = {
     },
 }
 
-LEARN_PROMPT = """You review a run of a personal assistant agent that works in a browser and on a Mac for Chirag.
+LEARN_PROMPT = """You review a run of a personal assistant agent that works in a browser and on his computer for Chirag.
 From the trace, extract what will make the NEXT similar task faster and more reliable.
 
 Playbook: write one only if the task involved a repeatable flow (a site, a booking, a purchase, a form). Make it

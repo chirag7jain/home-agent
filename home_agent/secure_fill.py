@@ -17,6 +17,7 @@ import time
 from urllib.parse import urlsplit
 
 from .audit import audit
+from .config import keystore_name
 from .vault import Vault
 
 ROLES = {
@@ -257,7 +258,7 @@ class SecureFiller:
                     return None, "Chirag didn't provide a password. Ask him how to proceed.", False
             self._login_cache[host] = (time.time() + 600, user, pw)
             if user and pw:
-                save = await b.ask(f"Save this login for {host.removeprefix('www.')} in your Mac's Keychain for next time?",
+                save = await b.ask(f"Save this login for {host.removeprefix('www.')} in your {keystore_name()} for next time?",
                                    ["yes", "no"])
                 if save.strip().lower().startswith("y"):
                     self.vault.add_login(host, user, pw)

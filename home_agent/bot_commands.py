@@ -24,7 +24,7 @@ LAPTOP_COMMANDS = [
     ("./run.sh", "start the agent (with the supervisor and self-fixer)"),
     ("./run.sh run", "start just the bot, without the supervisor"),
     ("./run.sh doctor", "check the setup and say what to fix"),
-    ("./run.sh vault add-login <site>", "save a login to the Keychain"),
+    ("./run.sh vault add-login <site>", "save a login to the Keychain / system keyring"),
     ("./run.sh vault add-card", "save a card (CVC is never stored)"),
     ("./run.sh vault add-address <label>", "save an address"),
     ("./run.sh vault list / remove <key>", "see or remove saved items"),

@@ -78,6 +78,29 @@ Add entries at the laptop (macOS may ask once to allow Keychain access; choose "
 Telegram bot chats aren't end-to-end encrypted, so for important accounts add the login with `vault add-login`
 rather than sending it in the chat.
 
+## Linux Mint (and other Debian/Ubuntu desktops)
+
+```bash
+sudo add-apt-repository ppa:deadsnakes/ppa && sudo apt update     # Python 3.14 (required)
+sudo apt install git python3.14 python3.14-venv python3.14-tk python3.14-dev gnome-keyring libsecret-1-0 bubblewrap chromium
+git clone <your repo> && cd home-agent
+./setup.sh            # requires Python 3.14; fill in ~/.home-agent/.env when it opens
+./run.sh doctor
+./run.sh
+deploy/install-autostart-linux.sh    # optional: start at login
+```
+What differs from macOS:
+- **Browser**: Google Chrome or Chromium, found automatically (`chrome_path` in config.yaml overrides).
+- **Vault**: the system keyring (GNOME Keyring, unlocked when you log in) instead of the Keychain. View it with
+  "Passwords and Keys".
+- **Desktop control**: needs an X11 session, which is Mint's default. On Wayland the browser still works but
+  desktop control doesn't.
+- **Reminders**: Telegram only; there's no Apple Reminders copy.
+- **Fixer sandbox**: bubblewrap instead of macOS's sandbox. If it can't run on your system the supervisor falls
+  back to the empty-environment runner and says so in its log.
+- **Start at login**: a desktop autostart entry, because the agent needs your desktop session for Chrome and the
+  keyring. Run it from the desktop, not over plain ssh.
+
 ## Using it
 
 Just describe the task: *"2 tickets for the 7pm Dune show at AMC Metreon Saturday, IMAX if it's within $10"*,

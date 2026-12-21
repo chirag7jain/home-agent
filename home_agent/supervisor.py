@@ -191,28 +191,46 @@ Finish with a line starting "SUMMARY:" (what you built and how to use it, two or
 
 # Folders the fixer and its tests must never read.
 PRIVATE_DIRS = ("~/.home-agent", "~/.ssh", "~/.aws", "~/.gnupg", "~/.config", "~/.netrc", "~/Library/Keychains",
-                "~/Library/Application Support/Google", "~/Library/Cookies")
+                "~/Library/Application Support/Google", "~/Library/Cookies",
+                "~/.local/share/keyrings", "~/.mozilla", "~/.password-store")
 
 
-def write_test_runner(path: Path, py: str, sandbox: bool = True) -> bool:
-    """Write the test wrapper script. Returns whether it uses the macOS sandbox."""
-    sandbox = sandbox and shutil.which("sandbox-exec") is not None
+def write_test_runner(path: Path, py: str, sandbox: bool = True) -> str:
+    """Write the test wrapper script. Returns the sandbox it uses: "sandbox-exec" (macOS), "bwrap" (Linux) or ""."""
+    kind = ""
+    if sandbox:
+        kind = "sandbox-exec" if shutil.which("sandbox-exec") else "bwrap" if shutil.which("bwrap") else ""
     home = str(Path.home())
-    denied = " ".join(f'(subpath "{d.replace("~", home, 1)}")' for d in PRIVATE_DIRS)
-    profile = ('(version 1)(allow default)(deny network*)(allow network* (local ip "localhost:*"))'
-               '(allow network* (remote ip "localhost:*"))(allow network* (remote unix-socket))'
-               f"(deny file-read* {denied})(deny file-write* {denied})")
-    wrap = f"sandbox-exec -p '{profile}' " if sandbox else ""
+    private = [d.replace("~", home, 1) for d in PRIVATE_DIRS]
+    setup, wrap = "", ""
+    if kind == "sandbox-exec":
+        denied = " ".join(f'(subpath "{d}")' for d in private)
+        profile = ('(version 1)(allow default)(deny network*)(allow network* (local ip "localhost:*"))'
+                   '(allow network* (remote ip "localhost:*"))(allow network* (remote unix-socket))'
+                   f"(deny file-read* {denied})(deny file-write* {denied})")
+        wrap = f"sandbox-exec -p '{profile}' "
+    elif kind == "bwrap":
+        # Read-only view of the system, writable only in the worktree and a temp folder, private folders replaced
+        # by empty ones, and a network namespace with nothing but localhost.
+        hide = " ".join(f"'{d}'" for d in private if " " not in d)
+        setup = (f"HIDE=''\nfor d in {hide}; do\n"
+                 '  if [ -d "$d" ]; then HIDE="$HIDE --tmpfs $d"; elif [ -e "$d" ]; then HIDE="$HIDE --ro-bind /dev/null $d"; fi\n'
+                 "done\n")
+        wrap = ('bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$T" "$T" --bind "$PWD" "$PWD" '
+                "$HIDE --unshare-net ")
+    note = {"sandbox-exec": "; sandboxed: no network except localhost, no access to private folders",
+            "bwrap": "; sandboxed (bubblewrap): read-only system, no network except localhost, private folders hidden",
+            "": ""}[kind]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"""#!/bin/sh
 # Written by the supervisor. Runs the tests for a proposed fix with an empty environment (no API key or bot token)
-# and its own throwaway data folder{'; sandboxed: no network except localhost, no access to private folders' if sandbox else ''}.
+# and its own throwaway data folder{note}.
 T=$(mktemp -d)
-exec env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" TMPDIR="$T" HOME_AGENT_DIR="$T/home-agent" \\
+{setup}exec env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME" TMPDIR="$T" HOME_AGENT_DIR="$T/home-agent" \\
   {wrap}"{py}" -m pytest -q -x -p no:cacheprovider "$@"
 """)
     path.chmod(0o755)
-    return sandbox
+    return kind
 
 
 class Telegram:
@@ -626,12 +644,12 @@ def main() -> None:
     repo = Path(__file__).resolve().parent.parent
     py = sys.executable
     claude = shutil.which(s.fixer_claude) or s.fixer_claude
-    # Tests run through a wrapper: empty environment, and on macOS a sandbox with no network (except localhost)
-    # and no access to your secrets. A fix is untrusted code until you approve it, and tests execute it.
+    # Tests run through a wrapper: empty environment, and a sandbox (sandbox-exec on macOS, bubblewrap on Linux)
+    # with no network except localhost and no access to your secrets. A fix is untrusted code until you approve it, and tests execute it.
     run_tests = HOME_DIR / "run" / "run-tests"
     sandboxed = write_test_runner(run_tests, py, sandbox=True)
     if sandboxed and subprocess.run([str(run_tests), "--version"], capture_output=True, timeout=120).returncode != 0:
-        log.warning("The sandboxed test runner doesn't work on this Mac; running fixer tests without the sandbox")
+        log.warning("The sandboxed test runner doesn't work on this machine; running fixer tests without it")
         sandboxed = write_test_runner(run_tests, py, sandbox=False)
     test_cmd = [str(run_tests)]
     private = ",".join(f"{tool}({d}/**)" for tool in ("Read", "Edit") for d in PRIVATE_DIRS)

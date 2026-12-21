@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.util
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import sys
 from pathlib import Path
 
 OK, WARN, BAD = "✅", "⚠️", "❌"
+REQUIRED_PYTHON = (3, 14)
 Check = tuple[str, str, str]  # (status, name, detail)
 
 
@@ -70,11 +72,13 @@ def run_checks(online: bool = True, browser: bool | None = None) -> list[Check]:
     home = config.HOME_DIR
 
     v = sys.version_info
-    add(OK if v >= (3, 10) else BAD, "Python", f"{v.major}.{v.minor}.{v.micro}")
+    add(OK if v[:2] == REQUIRED_PYTHON else BAD, "Python", f"{v.major}.{v.minor}.{v.micro}" + (
+        "" if v[:2] == REQUIRED_PYTHON else " (3.14 is required: install it and re-run ./setup.sh)"))
     missing = []
     for mod in ("anthropic", "playwright", "telegram", "yaml", "keyring", "mss", "pyautogui", "PIL"):
-        try:
-            importlib.import_module(mod)
+        try:  # installed? (importing pyautogui needs a display, so don't import here)
+            if importlib.util.find_spec(mod) is None:
+                missing.append(mod)
         except Exception:
             missing.append(mod)
     add(BAD if missing else OK, "Packages", f"missing: {', '.join(missing)}. Run ./setup.sh" if missing else "installed")
@@ -126,9 +130,31 @@ def run_checks(online: bool = True, browser: bool | None = None) -> list[Check]:
         import keyring
 
         name = type(keyring.get_keyring()).__module__
-        add(OK if "macOS" in name or sys.platform != "darwin" else WARN, "Keychain (vault)", name)
+        good = "macOS" in name if sys.platform == "darwin" else "fail" not in name and "null" not in name
+        add(OK if good else BAD, "Keyring (vault)", name if good else
+            f"{name}: no usable keyring. On Linux Mint: sudo apt install gnome-keyring libsecret-1-0, then log in again")
     except Exception as e:
-        add(WARN, "Keychain (vault)", f"{type(e).__name__}")
+        add(WARN, "Keyring (vault)", f"{type(e).__name__}")
+
+    if sys.platform.startswith("linux"):
+        session = os.environ.get("XDG_SESSION_TYPE", "")
+        if not os.environ.get("DISPLAY"):
+            add(WARN, "Desktop session", "no DISPLAY: Chrome needs a desktop session (start the agent from your "
+                "desktop, not over plain ssh)")
+        elif session == "wayland":
+            add(WARN, "Desktop session", "Wayland: desktop control needs X11. On Mint, pick “Cinnamon” (not Wayland) "
+                "at the login screen. The browser works either way")
+        else:
+            try:
+                from .desktop import front_window_linux
+
+                front = front_window_linux()
+                add(OK if front else WARN, "Desktop control (X11)", "can see the focused window" if front else
+                    "can't read the focused window; desktop screenshots will be refused")
+            except Exception as e:
+                add(WARN, "Desktop control (X11)", f"{type(e).__name__}. Try: sudo apt install python3-tk python3-dev")
+        add(OK if shutil.which("bwrap") else WARN, "Sandbox for fixer tests",
+            "bubblewrap available" if shutil.which("bwrap") else "not found: sudo apt install bubblewrap")
 
     if sys.platform == "darwin":
         try:

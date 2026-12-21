@@ -21,6 +21,7 @@ from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
 from .audit import audit
+from .config import keystore_name
 from .guards import luhn_ok
 from .vault import Vault, card_brand, mask_user
 
@@ -217,13 +218,13 @@ class CaptureManager:
         if self.mode == "auto":
             self._save(cand)
             if self.notify:
-                await self.notify(cid, f"💾 Saved {label} to your Keychain (captured from what you typed).")
+                await self.notify(cid, f"💾 Saved {label} to your {keystore_name()} (captured from what you typed).")
             return
         self.pending[cid] = cand
         if self.notify:
             verb = "Update the saved password for" if update else "Save"
             what = label if kind == "card" else label
-            await self.notify(cid, f"💾 {verb} {what} to your Keychain?\nYou typed it in the agent's Chrome on {domain}.")
+            await self.notify(cid, f"💾 {verb} {what} to your {keystore_name()}?\nYou typed it in the agent's Chrome on {domain}.")
 
     def _save(self, c: Candidate) -> None:
         if c.kind == "login":

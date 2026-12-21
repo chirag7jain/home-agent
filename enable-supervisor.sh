@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 # 1. Claude Code (writes the fixes)
 if ! command -v claude >/dev/null 2>&1; then
   if ! command -v npm >/dev/null 2>&1; then
-    echo "Claude Code needs Node.js first: brew install node   (then re-run this script)"; exit 1
+    echo "Claude Code needs Node.js first: brew install node (macOS) or sudo apt install nodejs npm (Linux), then re-run"; exit 1
   fi
   echo "==> Installing Claude Code"
   npm install -g @anthropic-ai/claude-code

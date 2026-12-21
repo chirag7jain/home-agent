@@ -193,7 +193,10 @@ def test_doctor_runs_and_explains(tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     checks = run_checks(online=False)
     by = {name: (status, detail) for status, name, detail in checks}
-    assert by["Python"][0] == "✅" and by["Settings"][0] == "❌" and "ANTHROPIC_API_KEY" in by["Settings"][1]
+    import sys
+
+    assert by["Python"][0] == ("✅" if sys.version_info[:2] == (3, 14) else "❌")
+    assert by["Settings"][0] == "❌" and "ANTHROPIC_API_KEY" in by["Settings"][1]
     assert by["Bot process"][0] == "⚠️" and "problem(s)" in format_checks(checks)
     (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=k\nTELEGRAM_BOT_TOKEN=t\nTELEGRAM_USER_ID=1\n")
     by = {name: (status, detail) for status, name, detail in run_checks(online=False)}

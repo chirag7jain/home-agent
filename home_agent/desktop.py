@@ -1,4 +1,4 @@
-"""Desktop driver: the SDK's computer toolset, controlling your Mac's screen with mss + pyautogui.
+"""Desktop driver: the SDK's computer toolset, controlling your screen (macOS, or Linux on X11) with mss + pyautogui.
 
 Use is for desktop apps; websites go through the browser toolset, which can read the page.
 Checks before acting:
@@ -42,11 +42,38 @@ _KEYMAP = {
     "space": "space", "delete": "delete", "up": "up", "down": "down", "left": "left", "right": "right",
     "pageup": "pageup", "pagedown": "pagedown", "home": "home", "end": "end",
     "ctrl": "ctrl", "control": "ctrl", "alt": "alt", "option": "option", "shift": "shift",
-    "super": "command" if sys.platform == "darwin" else "win", "cmd": "command", "command": "command", "meta": "command",
+    "super": "command", "cmd": "command", "command": "command", "meta": "command",
 }
+if sys.platform != "darwin":  # Linux/Windows: the Super ("Windows") key
+    _KEYMAP.update({k: "winleft" for k in ("super", "cmd", "command", "meta")})
+
+
+def front_window_linux() -> str:
+    """'<app class>|<window title>' of the focused window on X11 (via EWMH), 'Desktop|' if none, '' if unknown."""
+    from Xlib import X, display
+
+    d = display.Display()
+    try:
+        root = d.screen().root
+        prop = root.get_full_property(d.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+        if prop is None:
+            return ""  # no window manager info: can't tell what's in front
+        wid = int(prop.value[0]) if len(prop.value) else 0
+        if not wid:
+            return "Desktop|"
+        win = d.create_resource_object("window", wid)
+        cls = win.get_wm_class() or ("", "")
+        name = win.get_full_property(d.intern_atom("_NET_WM_NAME"), X.AnyPropertyType)
+        title = name.value if name is not None else (win.get_wm_name() or "")
+        if isinstance(title, bytes):
+            title = title.decode("utf-8", "replace")
+        return f"{cls[-1] or cls[0]}|{title}"
+    finally:
+        d.close()
 
 SECRET_WINDOW = re.compile(
-    r"^(KeePassXC|KeePassX|KeePass|Keychain Access|Passwords|1Password|Bitwarden)\||\.env\b|\.kdbx\b|\.home-agent",
+    r"^(KeePassXC|KeePassX|KeePass|Keychain Access|Passwords|1Password|Bitwarden|Seahorse|gnome-keyring\S*)\||"
+    r"Passwords and Keys|\.env\b|\.kdbx\b|\.home-agent",
     re.IGNORECASE)
 
 CLASSIFIER_PROMPT = (
@@ -63,7 +90,10 @@ class HomeDesktop(BetaAsyncAbstractComputerToolset20260801):
         self._fallback_approve = approve
         self._turn = asyncio.Lock()  # one mouse and keyboard: parallel tasks take turns
         self._client = AsyncAnthropic(api_key=settings.anthropic_api_key)
-        import pyautogui  # imported here so the rest of the app works without a display
+        try:
+            import pyautogui  # imported here so the rest of the app works without a display
+        except SystemExit:  # on Linux, pyautogui exits the whole program when tkinter is missing
+            raise RuntimeError("desktop control needs tkinter: sudo apt install python3-tk python3-dev") from None
 
         pyautogui.FAILSAFE = True  # slam the mouse into a screen corner to abort
         pyautogui.PAUSE = 0.05
@@ -118,6 +148,17 @@ class HomeDesktop(BetaAsyncAbstractComputerToolset20260801):
     async def _refuse_secret_windows(self) -> None:
         """Never let a screenshot show a password manager, the Keychain, or a .env / .kdbx file."""
         if sys.platform != "darwin":
+            try:
+                front = await asyncio.to_thread(front_window_linux)
+            except Exception:
+                front = ""
+            if not front:
+                raise ToolError("Refused: can't confirm what's on screen (needs an X11 desktop session; "
+                                "run ./run.sh doctor).")
+            if SECRET_WINDOW.search(front):
+                audit("desktop_refused_secret_window")
+                raise ToolError("Refused: a password manager or secrets file is in front. Don't open those; "
+                                "use secure_fill for logins.")
             return
         script = ('tell application "System Events" to set p to first application process whose frontmost is true\n'
                   'set n to name of p\nset t to ""\ntry\nset t to name of front window of p\nend try\n'

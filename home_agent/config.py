@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +36,22 @@ def clean_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
 
 
+def default_chrome_path() -> str:
+    """Where Chrome (or Chromium) lives on this system."""
+    if sys.platform == "darwin":
+        return "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return "/usr/bin/google-chrome"
+
+
+def keystore_name() -> str:
+    """What the OS calls the place `keyring` stores secrets, for messages."""
+    return "Keychain" if sys.platform == "darwin" else "system keyring"
+
+
 @dataclass
 class Settings:
     anthropic_api_key: str = field(repr=False)
@@ -53,7 +71,7 @@ class Settings:
     # Browser
     # attach: start Chrome normally (own profile) and attach over its local DevTools port. launch: Playwright starts it.
     browser_mode: str = "attach"
-    chrome_path: str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    chrome_path: str = field(default_factory=default_chrome_path)
     cdp_port_start: int = 18800  # the agent's Chrome uses the first free port from here (not 9222: others use it)
     chrome_idle_close_min: float = 15  # quit the agent's Chrome after this long unused (0 = keep it open)
     chrome_args: list[str] = field(default_factory=list)
@@ -72,7 +90,7 @@ class Settings:
     memory_dir: Path = HOME_DIR / "memory"
     db_path: Path = HOME_DIR / "home_agent.db"
     audit_log: Path = HOME_DIR / "audit.jsonl"
-    apple_reminders: bool = True  # also add reminders to macOS Reminders (syncs to iPhone)
+    apple_reminders: bool = True  # macOS only: also add reminders to Apple Reminders (syncs to iPhone)
 
     # Remote MCP servers (APIs first): passed to the Messages API mcp_servers parameter
     mcp_servers: list[dict] = field(default_factory=list)
